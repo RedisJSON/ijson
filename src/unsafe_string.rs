@@ -295,20 +295,25 @@ impl IString {
         debug_assert!((1..=INLINE_STRING_MAX_LEN).contains(&len));
 
         // Text bytes in little-endian order: byte i of the string is bits 8*i..8*i+8 of `text`.
-        let text: u64 = if len >= 4 {
+        let text: u64 = match len {
             // Two overlapping 4-byte loads cover 4..=7 bytes; the overlap holds identical bytes.
-            let lo = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
-            let hi = u32::from_le_bytes(bytes[len - 4..].try_into().unwrap()) as u64;
-            lo | (hi << (8 * (len - 4)))
-        } else {
-            let mut t = bytes[0] as u64;
-            if len > 1 {
-                t |= (bytes[1] as u64) << 8;
+            4..=INLINE_STRING_MAX_LEN => {
+                let lo = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
+                let hi = u32::from_le_bytes(bytes[len - 4..].try_into().unwrap()) as u64;
+                lo | (hi << (8 * (len - 4)))
             }
-            if len > 2 {
-                t |= (bytes[2] as u64) << 16;
+            // 1..=3 bytes, one byte at a time.
+            1..=3 => {
+                let mut t = bytes[0] as u64;
+                if len > 1 {
+                    t |= (bytes[1] as u64) << 8;
+                }
+                if len > 2 {
+                    t |= (bytes[2] as u64) << 16;
+                }
+                t
             }
-            t
+            _ => unreachable!("an inline string holds 1..={} bytes", INLINE_STRING_MAX_LEN),
         };
 
         // Byte 0 holds the length above the tag bits, bytes 1..=len the text, the rest zero.
