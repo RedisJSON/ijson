@@ -53,6 +53,7 @@ jobs:
           - fuzz_cbor_roundtrip
           - fuzz_cbor_stream_decode
           - fuzz_object_ops
+          - fuzz_json_writer
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
