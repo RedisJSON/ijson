@@ -54,6 +54,7 @@ pub use value::{
 /// CBOR encode/decode for [`IValue`] using RFC 8746 typed array tags.
 pub mod cbor;
 mod de;
+pub mod json_writer;
 mod ser;
 pub use cbor::{
     decode, decode_compressed, decode_with_depth_limit, encode, encode_compressed, encode_into,
@@ -62,6 +63,7 @@ pub use cbor::{
     StreamStrings, StringDictionary,
 };
 pub use de::{from_value, FPHAConfig, IValueDeserSeed};
+pub use json_writer::{to_string, to_vec, to_writer, write_json};
 pub use ser::to_value;
 
 /// Trait to implement defrag allocator

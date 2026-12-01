@@ -151,6 +151,19 @@ fn serialise_indent(v: &IValue) -> Vec<u8> {
     out
 }
 
+/// The same bytes as `serialise_compact`, written by `ijson::to_vec` (walks the `IValue` directly).
+fn serialise_native_compact(v: &IValue) -> Vec<u8> {
+    ijson::to_vec(v)
+}
+
+/// The same bytes as `serialise_indent`, written by `ijson::write_json`.
+fn serialise_native_indent(v: &IValue) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut fmt = serde_json::ser::PrettyFormatter::with_indent(b"  ");
+    ijson::write_json(&mut out, &mut fmt, v).unwrap();
+    out
+}
+
 /// Pass-through defrag allocator: realloc = copy to a fresh allocation (what RedisJSON's
 /// `defrag.rs` does through the module API, minus the allocator's own fragmentation logic).
 struct CopyDefrag;
@@ -277,6 +290,12 @@ fn bench_serialise(c: &mut Criterion) {
         g.bench_with_input(BenchmarkId::new("indent", name), &doc, |b, d| {
             b.iter(|| black_box(serialise_indent(d)))
         });
+        g.bench_with_input(BenchmarkId::new("native-compact", name), &doc, |b, d| {
+            b.iter(|| black_box(serialise_native_compact(d)))
+        });
+        g.bench_with_input(BenchmarkId::new("native-indent", name), &doc, |b, d| {
+            b.iter(|| black_box(serialise_native_indent(d)))
+        });
     }
     // One JSON.GET per key.
     for (name, lines) in ndjson_fixtures() {
@@ -293,6 +312,20 @@ fn bench_serialise(c: &mut Criterion) {
             b.iter(|| {
                 for d in ds {
                     black_box(serialise_indent(d));
+                }
+            })
+        });
+        g.bench_with_input(BenchmarkId::new("native-compact", name), &docs, |b, ds| {
+            b.iter(|| {
+                for d in ds {
+                    black_box(serialise_native_compact(d));
+                }
+            })
+        });
+        g.bench_with_input(BenchmarkId::new("native-indent", name), &docs, |b, ds| {
+            b.iter(|| {
+                for d in ds {
+                    black_box(serialise_native_indent(d));
                 }
             })
         });

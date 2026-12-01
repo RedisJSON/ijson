@@ -55,3 +55,10 @@ path = "fuzz_targets/fuzz_object_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_json_writer"
+path = "fuzz_targets/fuzz_json_writer.rs"
+test = false
+doc = false
+bench = false
