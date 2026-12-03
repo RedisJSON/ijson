@@ -153,7 +153,7 @@ fn serialise_indent(v: &IValue) -> Vec<u8> {
 
 /// The same bytes as `serialise_compact`, written by `ijson::to_vec` (walks the `IValue` directly).
 fn serialise_native_compact(v: &IValue) -> Vec<u8> {
-    ijson::to_vec(v)
+    ijson::to_vec(v).unwrap()
 }
 
 /// The same bytes as `serialise_indent`, written by `ijson::write_json`.

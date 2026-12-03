@@ -60,36 +60,41 @@ where
 /// Serialises `value` as compact JSON text into a new byte vector.
 ///
 /// Produces exactly the bytes `serde_json::to_vec(value)` produces.
-#[must_use]
-pub fn to_vec(value: &IValue) -> Vec<u8> {
-    let mut out = Vec::with_capacity(INITIAL_CAPACITY);
-    // Writing into a `Vec` cannot fail.
-    write_value(&mut out, &mut CompactFormatter, value).expect("writing to a Vec cannot fail");
-    out
+///
+/// # Errors
+///
+/// Propagates errors from the writer.
+pub fn to_vec(value: &IValue) -> io::Result<Vec<u8>> {
+    to_vec_with_formatter(value, &mut CompactFormatter)
 }
 
 /// Serialises `value` as compact JSON text into a new string.
 ///
 /// Produces exactly the string `serde_json::to_string(value)` produces.
-#[must_use]
-pub fn to_string(value: &IValue) -> String {
-    let out = to_vec(value);
-    // Safety: the writer only emits ASCII punctuation, ASCII number text,
-    // ASCII escapes and runs of the input strings split at ASCII bytes, so
-    // the output is valid UTF-8 (serde_json's `to_string` relies on the same).
-    unsafe { String::from_utf8_unchecked(out) }
+///
+/// # Errors
+///
+/// Propagates errors from the writer.
+pub fn to_string(value: &IValue) -> io::Result<String> {
+    let out = to_vec(value)?;
+    // Safety: the compact formatter emits ASCII tokens and escapes, and
+    // copies valid UTF-8 fragments split at ASCII byte boundaries.
+    Ok(unsafe { String::from_utf8_unchecked(out) })
 }
 
 /// Serialises `value` into a new byte vector, with the tokens laid out by
 /// `formatter`.
-#[must_use]
-pub fn to_vec_with_formatter<F>(value: &IValue, formatter: &mut F) -> Vec<u8>
+///
+/// # Errors
+///
+/// Returns the first error from the formatter.
+pub fn to_vec_with_formatter<F>(value: &IValue, formatter: &mut F) -> io::Result<Vec<u8>>
 where
     F: ?Sized + Formatter,
 {
     let mut out = Vec::with_capacity(INITIAL_CAPACITY);
-    write_value(&mut out, formatter, value).expect("writing to a Vec cannot fail");
-    out
+    write_value(&mut out, formatter, value)?;
+    Ok(out)
 }
 
 /// First allocation of the output of [`to_vec`]. serde_json starts at 128
@@ -471,7 +476,7 @@ mod tests {
     fn check(v: &IValue) {
         let expected = serde_json::to_vec(v).unwrap();
         assert_eq!(
-            String::from_utf8_lossy(&to_vec(v)),
+            String::from_utf8_lossy(&to_vec(v).unwrap()),
             String::from_utf8_lossy(&expected)
         );
         let mut pretty = Vec::new();

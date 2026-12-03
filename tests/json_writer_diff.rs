@@ -9,16 +9,23 @@ use rand::{Rng, SeedableRng};
 use serde::de::DeserializeSeed;
 use serde::Serialize;
 
+#[path = "support/recording_formatter.rs"]
+mod recording_formatter;
+
 fn check(v: &IValue) {
+    recording_formatter::check(v);
     let want = serde_json::to_vec(v).unwrap();
-    let got = ijson::to_vec(v);
+    let got = ijson::to_vec(v).unwrap();
     assert!(
         got == want,
         "compact differs:\n got {}\nwant {}",
         String::from_utf8_lossy(&got),
         String::from_utf8_lossy(&want)
     );
-    assert_eq!(ijson::to_string(v), serde_json::to_string(v).unwrap());
+    assert_eq!(
+        ijson::to_string(v).unwrap(),
+        serde_json::to_string(v).unwrap()
+    );
 
     for indent in [&b"  "[..], &b"\t"[..]] {
         let mut got = Vec::new();
@@ -173,7 +180,7 @@ fn every_byte_escape_matches_serde_json() {
                 }
                 let s = String::from_utf8(s).unwrap();
                 let v = IValue::from(s.as_str());
-                assert_eq!(ijson::to_vec(&v), serde_json::to_vec(&v).unwrap());
+                assert_eq!(ijson::to_vec(&v).unwrap(), serde_json::to_vec(&v).unwrap());
             }
         }
     }
@@ -193,4 +200,49 @@ fn typed_float_arrays_match_serde_json() {
             .collect();
         parse_all_ways(&serde_json::to_string(&arr).unwrap());
     }
+}
+
+#[test]
+fn integer_storage_widths_match_serde_json() {
+    use ijson::{array::ArraySliceRef, IArray};
+
+    macro_rules! check_array {
+        ($tag:ident, $($v:expr),+ ) => {{
+            let array = IArray::try_from(vec![$($v),+]).unwrap();
+            assert!(matches!(array.as_slice(), ArraySliceRef::$tag(_)));
+            check(&array.into());
+        }};
+    }
+    check_array!(I8, i8::MIN, -1, 2, i8::MAX);
+    check_array!(U8, 0, u8::MAX);
+    check_array!(I16, i16::MIN, i16::MAX);
+    check_array!(U16, 0, 40000, u16::MAX);
+    check_array!(I32, i32::MIN, i32::MAX);
+    check_array!(U32, 0, 3000000000, u32::MAX);
+    check_array!(I64, i64::MIN, i64::MAX);
+    check_array!(U64, 0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX);
+
+    let mixed: IValue =
+        serde_json::from_str("[-9223372036854775808,18446744073709551615]").unwrap();
+    assert!(matches!(
+        mixed.as_array().unwrap().as_slice(),
+        ArraySliceRef::Heterogeneous(_)
+    ));
+    check(&mixed);
+}
+
+#[test]
+fn formatter_error_reaches_caller() {
+    use std::io::{self, Write};
+
+    struct RejectValue;
+    impl serde_json::ser::Formatter for RejectValue {
+        fn write_null<W: ?Sized + Write>(&mut self, _: &mut W) -> io::Result<()> {
+            Err(io::Error::other("rejected null"))
+        }
+    }
+
+    let err =
+        ijson::json_writer::to_vec_with_formatter(&IValue::NULL, &mut RejectValue).unwrap_err();
+    assert_eq!(err.to_string(), "rejected null");
 }

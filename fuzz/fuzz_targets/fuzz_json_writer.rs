@@ -11,9 +11,17 @@ use libfuzzer_sys::fuzz_target;
 use serde::de::DeserializeSeed;
 use serde::Serialize;
 
+#[path = "../../tests/support/recording_formatter.rs"]
+mod recording_formatter;
+
 fn check(v: &IValue) {
+    recording_formatter::check(v);
     let expected = serde_json::to_vec(v).unwrap();
-    assert_eq!(ijson::to_vec(v), expected, "compact output differs");
+    assert_eq!(
+        ijson::to_vec(v).unwrap(),
+        expected,
+        "compact output differs"
+    );
 
     let mut got = Vec::new();
     ijson::write_json(
