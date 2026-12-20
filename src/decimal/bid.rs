@@ -1,4 +1,5 @@
-//! BID (IEEE 754 binary integer decimal) cells and the decQuad bridge to decNumber.
+//! BID (IEEE 754 binary integer decimal) cells, the Dec128 CBOR payload, and the decQuad bridge
+//! to decNumber.
 
 use dec::Decimal128;
 use decnumber_sys::{decQuad, decQuadFromBCD, DECQUAD_Pmax};
@@ -14,6 +15,15 @@ impl Decimal {
     #[must_use]
     pub fn to_bid_le(self) -> [u8; 16] {
         self.bits().to_le_bytes()
+    }
+
+    /// Decodes the BID little-endian bytes [`Decimal::to_bid_le`] gives, reduced. `None` for
+    /// bytes no finite decimal128 encodes: ±infinity, NaNs, the large-coefficient form (exponent
+    /// field `11...`, coefficient 2^113 and up, which BID reads as zero) and coefficients from
+    /// 10^34.
+    #[must_use]
+    pub(crate) fn from_bid_le(bytes: [u8; 16]) -> Option<Self> {
+        Self::from_bits(u128::from_le_bytes(bytes))
     }
 }
 

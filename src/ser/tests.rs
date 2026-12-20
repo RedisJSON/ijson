@@ -1,6 +1,6 @@
-use crate::array::{ArraySliceRef, FloatType};
+use crate::array::{ArraySliceRef, ArrayTag, FloatType};
 use crate::test_support::documents_with_decimals;
-use crate::test_support::{decimal_value, exponent_text};
+use crate::test_support::{classified, decimal_value, exponent_text};
 use crate::{FPHAConfig, IArray, INumber, IValue, IValueDeserSeed, NumberRepr};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -214,6 +214,44 @@ fn to_value_gives_back_documents_with_decimals_and_keeps_a_decimal_scalar_a_deci
         scalar.as_number().is_some_and(INumber::is_decimal),
         "{scalar:?}"
     );
+}
+
+#[mockalloc::test]
+fn to_value_of_decimal_numbers_builds_dec128_within_capacity_or_unpacks_on_an_int() {
+    let first = || classified("0.10000000000000001");
+    let cases: [(Vec<INumber>, ArrayTag); 3] = [
+        (vec![first()], ArrayTag::Dec128),
+        (
+            vec![
+                first(),
+                INumber::try_from(0.5).expect("finite"),
+                classified("1e400"),
+            ],
+            ArrayTag::Dec128,
+        ),
+        (
+            vec![first(), INumber::from(2), INumber::from(3)],
+            ArrayTag::Heterogeneous,
+        ),
+    ];
+    for (numbers, want_tag) in cases {
+        let converted = crate::to_value(&numbers).expect("to_value accepts decimals");
+        let array = converted.as_array().expect("a Vec converts to an array");
+
+        assert_eq!(array.as_slice().type_tag(), want_tag, "{converted:?}");
+        assert_eq!(array.len() as usize, numbers.len());
+        assert!(
+            array.len() <= array.capacity(),
+            "len {} > capacity {}",
+            array.len(),
+            array.capacity()
+        );
+        assert_eq!(
+            crate::to_string(&converted).expect("in memory"),
+            serde_json::to_string(&numbers).expect("serializes"),
+            "every cell keeps its value"
+        );
+    }
 }
 
 fn to_value_of_raw(text: &str) -> IValue {

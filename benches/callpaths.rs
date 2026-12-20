@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use ijson::{
-    decode, decode_compressed, encode, encode_compressed, Defrag, DefragAllocator, FPHAConfig,
-    FloatType, IArray, INumber, IObject, IString, IValue, IValueDeserSeed, StreamDecoder,
-    StreamEncoder, StreamEncoderConfig, TryExtend,
+    decode, decode_compressed, encode, encode_compressed, Decimal, DecimalOp, Defrag,
+    DefragAllocator, FPHAConfig, FloatType, IArray, INumber, IObject, IString, IValue,
+    RecursionLimit, StreamDecoder, StreamEncoder, StreamEncoderConfig, TryExtend,
 };
 use serde::Serialize;
 
@@ -60,6 +60,14 @@ fn fixtures() -> Vec<(&'static str, String)> {
         ),
         ("floats-1024", float_array_json(1024)),
         ("ints-1024", int_array_json(1024)),
+        (
+            "shortest-floats-1024",
+            random_float_array_json(1024, |v| v.to_string()),
+        ),
+        (
+            "g17-floats-1024",
+            random_float_array_json(1024, |v| format!("{v:.16e}")),
+        ),
     ]
 }
 
@@ -94,10 +102,36 @@ impl Lcg {
     }
 }
 
+/// `0.` and `digits` significant digits, the first and last nonzero: from 18 digits no f64's
+/// shortest text (at most 17) has its value, so it parses as a decimal.
+fn decimal_text(lcg: &mut Lcg, digits: u64) -> String {
+    let mut text = String::from("0.");
+    for index in 0..digits {
+        let is_end = index == 0 || index == digits - 1;
+        let digit = if is_end {
+            1 + lcg.next() % 9
+        } else {
+            lcg.next() % 10
+        };
+        text.push(char::from(b'0' + u8::try_from(digit).expect("a digit")));
+    }
+    text
+}
+
 fn float_array_json(n: usize) -> String {
     let mut g = Lcg(0x5eed);
     let items: Vec<String> = (0..n)
         .map(|_| format!("{:.6}", (g.next() % 2_000_000) as f64 / 1000.0 - 1000.0))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// Floats in [0, 1) with full precision: `{}` writes the shortest text (as Python and JS do,
+/// 16-17 digits), `{:.16e}` always 17 digits (as jansson's `%.17g`), which a double changes.
+fn random_float_array_json(n: usize, write: impl Fn(f64) -> String) -> String {
+    let mut g = Lcg(0xf17);
+    let items: Vec<String> = (0..n)
+        .map(|_| write((g.next() >> 1) as f64 / (1_u64 << 52) as f64))
         .collect();
     format!("[{}]", items.join(","))
 }
@@ -128,12 +162,12 @@ fn wide_object() -> IObject {
 
 /// `IValueManager::from_str` for `Format::JSON`, `limit_depth = true`, optional FPHA type.
 fn parse(s: &str, fpha: Option<FloatType>) -> IValue {
-    let mut de = serde_json::Deserializer::from_str(s);
-    let v = IValueDeserSeed::new(fpha.map(FPHAConfig::new_with_type))
-        .deserialize_compact_objects(&mut de)
-        .unwrap();
-    de.end().unwrap();
-    v
+    ijson::parse_str(
+        s,
+        fpha.map(FPHAConfig::new_with_type),
+        RecursionLimit::Default,
+    )
+    .unwrap()
 }
 
 /// `KeyValue::serialize_object` with default formatting: serde_json's compact serializer.
@@ -208,6 +242,7 @@ fn rotate_left(a: &mut IArray, n: usize) {
         I64(s) => s.rotate_left(n),
         U64(s) => s.rotate_left(n),
         F64(s) => s.rotate_left(n),
+        Dec128(s) => s.rotate_left(n),
     }
 }
 
@@ -796,6 +831,148 @@ fn bench_cbor(c: &mut Criterion) {
             BatchSize::SmallInput,
         )
     });
+    // 1 K decimals of 18 to 34 digits, none an f64's shortest text: as a Dec128 array (BID
+    // cells), as a heterogeneous array of tag 4 scalars, and an f64 array of the same length.
+    g.throughput(Throughput::Elements(1024));
+    let mut lcg = Lcg(11);
+    let decimals: Vec<Decimal> = (0..1024)
+        .map(|_| {
+            let digits = 18 + lcg.next() % 17;
+            decimal_text(&mut lcg, digits).parse().expect("a decimal")
+        })
+        .collect();
+    assert!(
+        decimals.iter().all(|d| d.into_inumber().is_decimal()),
+        "every fixture is a decimal"
+    );
+    let mut dec128 = IArray::new();
+    for &d in &decimals {
+        dec128.push(INumber::from(d)).unwrap();
+    }
+    let mut scalars = IArray::new();
+    scalars.push(IValue::NULL).unwrap();
+    for &d in &decimals {
+        scalars.push(d.into_inumber()).unwrap();
+    }
+    let mut f64s = IArray::new();
+    for &d in &decimals {
+        f64s.push(d.to_f64_lossy()).unwrap();
+    }
+    for (name, array) in [
+        ("decode-dec128-1024", dec128),
+        ("decode-decimal-scalars-1024", scalars),
+        ("decode-f64-1024", f64s),
+    ] {
+        let bytes = encode(&IValue::from(array));
+        g.bench_function(name, |b| b.iter_with_large_drop(|| decode(&bytes).unwrap()));
+    }
+    g.finish();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decimal text (decimal/parse.rs)
+// ---------------------------------------------------------------------------------------------
+
+fn bench_decimal(c: &mut Criterion) {
+    init();
+    let mut g = c.benchmark_group("decimal");
+    g.throughput(Throughput::Elements(1024));
+    // 1 K decimals of 18 to 35 digits, none an f64's shortest text.
+    let mut lcg = Lcg(11);
+    let long: Vec<String> = (0..1024)
+        .map(|_| {
+            let digits = 18 + lcg.next() % 18;
+            decimal_text(&mut lcg, digits)
+        })
+        .collect();
+    assert!(
+        long.iter()
+            .all(|text| text.parse::<INumber>().is_ok_and(|n| n.is_decimal())),
+        "every fixture is a decimal"
+    );
+    g.bench_function("parse-decimal-1024", |b| {
+        b.iter(|| {
+            for text in &long {
+                black_box(text.parse::<Decimal>().expect("a decimal"));
+            }
+        })
+    });
+    // 1 K short floats (an f64's shortest text): the classifying parse a literal takes.
+    let short: Vec<String> = (0..1024)
+        .map(|_| format!("{}", (lcg.next() % 10_000_000) as f64 / 1000.0 + 0.001))
+        .collect();
+    g.bench_function("parse-inumber-short-floats-1024", |b| {
+        b.iter(|| {
+            for text in &short {
+                black_box(text.parse::<INumber>().expect("a number"));
+            }
+        })
+    });
+    // Arithmetic, comparison and conversion on 1 K pairs of those decimals (decimal/arith.rs).
+    let decimals: Vec<Decimal> = long
+        .iter()
+        .map(|text| text.parse().expect("a decimal"))
+        .collect();
+    let pairs: Vec<(Decimal, Decimal)> = decimals
+        .iter()
+        .copied()
+        .zip(decimals.iter().rev().copied())
+        .collect();
+    let three: Decimal = "3".parse().expect("a decimal");
+    for (name, op) in [
+        ("add-1024", DecimalOp::Add),
+        ("mul-1024", DecimalOp::Mul),
+        ("div-1024", DecimalOp::Div),
+        ("rem-1024", DecimalOp::Rem),
+    ] {
+        g.bench_function(name, |b| {
+            b.iter(|| {
+                for &(lhs, rhs) in &pairs {
+                    black_box(lhs.checked(op, rhs).expect("a finite result"));
+                }
+            })
+        });
+    }
+    g.bench_function("pow3-1024", |b| {
+        b.iter(|| {
+            for &value in &decimals {
+                black_box(
+                    value
+                        .checked(DecimalOp::Pow, three)
+                        .expect("a finite result"),
+                );
+            }
+        })
+    });
+    g.bench_function("sqrt-1024", |b| {
+        b.iter(|| {
+            for &value in &decimals {
+                black_box(value.sqrt().expect("a positive value"));
+            }
+        })
+    });
+    g.bench_function("cmp-1024", |b| {
+        b.iter(|| {
+            for &(lhs, rhs) in &pairs {
+                black_box(lhs.cmp(&rhs));
+            }
+        })
+    });
+    g.bench_function("to-f64-1024", |b| {
+        b.iter(|| {
+            for &value in &decimals {
+                black_box(value.to_f64_lossy());
+            }
+        })
+    });
+    g.bench_function("to-json-text-1024", |b| {
+        b.iter(|| {
+            let mut buf = [0_u8; Decimal::JSON_TEXT_CAPACITY];
+            for value in &decimals {
+                black_box(value.to_json_text(&mut buf).len());
+            }
+        })
+    });
     g.finish();
 }
 
@@ -877,6 +1054,6 @@ criterion_group! {
     name = referee;
     config = config();
     targets = bench_parse, bench_serialise, bench_lookup, bench_mutation, bench_typed_arrays,
-              bench_clone_drop, bench_cbor, bench_memory_defrag
+              bench_clone_drop, bench_cbor, bench_decimal, bench_memory_defrag
 }
 criterion_main!(referee);

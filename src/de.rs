@@ -9,10 +9,15 @@ use serde::{forward_to_deserialize_any, Deserialize, Deserializer};
 use serde_json::error::Error;
 
 use crate::parse::NumberScanner;
-use crate::{DestructuredRef, FloatType, IArray, INumber, IObject, IString, IValue, NumberRepr};
+use crate::{
+    Decimal, DestructuredRef, FloatType, IArray, INumber, IObject, IString, IValue, NumberRepr,
+};
 
 /// How an error names a decimal: "invalid type: decimal number, expected ...".
 const DECIMAL_NUMBER: &str = "decimal number";
+/// The error of an FPHA DEC128 array read through serde, which sees numbers only as f64.
+const FPHA_DEC128_NEEDS_TEXT: &str =
+    "FPHA DEC128 requires a parser that reads the number text (parse_str), not IValueDeserSeed";
 
 #[derive(Debug, Clone, Copy)]
 /// Configuration for floating point homogeneous arrays.
@@ -29,6 +34,9 @@ impl FPHAConfig {
 }
 
 /// Seed for deserializing an [`IValue`].
+///
+/// An array read with [`FloatType::Dec128`] is an error: serde hands numbers over as f64, not
+/// as the decimal their text spells. [`parse_str`](crate::parse_str) reads the text.
 #[derive(Debug, Default)]
 pub struct IValueDeserSeed {
     /// Optional FPHA configuration for homogeneous arrays.
@@ -422,7 +430,18 @@ impl<'de> Visitor<'de> for ArrayVisitor<'_> {
     where
         V: SeqAccess<'de>,
     {
-        let lossy_type = self.fpha_config.map(|config| config.fpha_type);
+        let fpha_type = self.fpha_config.map(|config| config.fpha_type);
+        let lossy_type = match fpha_type {
+            Some(
+                float_type @ (FloatType::F16 | FloatType::BF16 | FloatType::F32 | FloatType::F64),
+            ) => Some(float_type),
+            Some(FloatType::Dec128) | None => None,
+        };
+        if fpha_type == Some(FloatType::Dec128) && self.numbers.is_none() {
+            // A Deserializer hands over a number as serde's f64, which is not the decimal the
+            // text spells (41208047024.702700 arrives as 41208047024.702705).
+            return Err(SError::custom(FPHA_DEC128_NEEDS_TEXT));
+        }
         let mut arr = IArray::with_capacity(visitor.size_hint().unwrap_or(0))
             .map_err(|_| SError::custom("Failed to allocate array"))?;
         loop {
@@ -899,6 +918,7 @@ impl<'de> Deserializer<'de> for &'de IArray {
             ArraySliceRef::I64(slice) => deserialize_typed_array!(I64, slice),
             ArraySliceRef::U64(slice) => deserialize_typed_array!(U64, slice),
             ArraySliceRef::F64(slice) => deserialize_typed_array!(F64, slice),
+            ArraySliceRef::Dec128(slice) => deserialize_typed_array!(Dec128, slice),
         }
     }
 
@@ -1152,6 +1172,7 @@ enum Iter<'de> {
     I64(std::slice::Iter<'de, i64>),
     U64(std::slice::Iter<'de, u64>),
     F64(std::slice::Iter<'de, f64>),
+    Dec128(std::slice::Iter<'de, Decimal>),
 }
 
 impl<'de> ArrayAccess<'de> {
@@ -1170,6 +1191,7 @@ impl<'de> ArrayAccess<'de> {
             Iter::I64(it) => it.len(),
             Iter::U64(it) => it.len(),
             Iter::F64(it) => it.len(),
+            Iter::Dec128(it) => it.len(),
         }
     }
 }
@@ -1242,11 +1264,46 @@ impl<'de> SeqAccess<'de> for ArrayAccess<'de> {
                 Some(v) => seed.deserialize((*v).into_deserializer()).map(Some),
                 None => Ok(None),
             },
+            Iter::Dec128(it) => match it.next() {
+                Some(_) => seed.deserialize(DecimalCellDeserializer).map(Some),
+                None => Ok(None),
+            },
         }
     }
 
     fn size_hint(&self) -> Option<usize> {
         Some(self.remaining_len())
+    }
+}
+
+/// A Dec128 cell: like a decimal scalar, it is an "invalid type: decimal number" error.
+struct DecimalCellDeserializer;
+
+impl<'de> Deserializer<'de> for DecimalCellDeserializer {
+    type Error = Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Error>
+    where
+        V: Visitor<'de>,
+    {
+        Err(SError::invalid_type(
+            Unexpected::Other(DECIMAL_NUMBER),
+            &visitor,
+        ))
+    }
+
+    // Skipped like a decimal scalar.
+    fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Error>
+    where
+        V: Visitor<'de>,
+    {
+        visitor.visit_unit()
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier
     }
 }
 
@@ -1539,21 +1596,53 @@ mod tests {
         assert_decimal_type_error(from_value::<INumber>(&scalar), "INumber");
 
         let documents = crate::test_support::documents_with_decimals();
-        let [_, (heterogeneous, _), (nested, _)] = &documents[..] else {
-            panic!("a scalar, a heterogeneous array and a nested object");
+        let [_, (heterogeneous, _), (nested, _), (dec128, _)] = &documents[..] else {
+            panic!("a scalar, a heterogeneous array, a nested object and a Dec128 array");
         };
         assert_decimal_type_error(from_value::<Vec<serde_json::Value>>(heterogeneous), "array");
         assert_decimal_type_error(from_value::<serde_json::Value>(nested), "nested object");
         type Map = std::collections::BTreeMap<String, serde_json::Value>;
         assert_decimal_type_error(from_value::<Map>(nested), "nested object into a map");
+        assert_decimal_type_error(from_value::<Vec<f64>>(dec128), "Dec128 into Vec<f64>");
+        assert_decimal_type_error(from_value::<serde_json::Value>(dec128), "Dec128");
     }
 
     #[test]
-    fn ignored_any_skips_decimal_scalars() {
+    fn ignored_any_skips_decimal_scalars_and_dec128_cells() {
         for (document, what) in crate::test_support::documents_with_decimals() {
             let skipped = from_value::<serde::de::IgnoredAny>(&document);
 
             assert!(skipped.is_ok(), "{what}: {skipped:?}");
         }
+        let dec128 = crate::parse_str(
+            "[0.10000000000000001, 1.5]",
+            None,
+            crate::RecursionLimit::Default,
+        )
+        .expect("in range");
+        let cells = from_value::<Vec<serde::de::IgnoredAny>>(&dec128).expect("Dec128 cells");
+        assert_eq!(cells.len(), 2);
+    }
+
+    #[test]
+    fn a_seed_with_fpha_dec128_is_an_error_instead_of_storing_serde_f64_values() {
+        let want = "FPHA DEC128 requires a parser that reads the number text";
+        let seed = || IValueDeserSeed::new(Some(FPHAConfig::new_with_type(FloatType::Dec128)));
+        // serde_json hands the seed 41208047024.702705, the f64 nearest 41208047024.702700.
+        let texts = [
+            "[41208047024.702700, 0.10000000000000001, 1]",
+            "[]",
+            r#"{"a":[1.5]}"#,
+            "[[0.5]]",
+        ];
+        for text in texts {
+            let result = seed().deserialize(&mut serde_json::Deserializer::from_str(text));
+            let error = result.expect_err(text).to_string();
+            assert!(error.contains(want), "{text}: {error}");
+        }
+        let mut deserializer = serde_json::Deserializer::from_str(r#"{"v":[0.1,0.2]}"#);
+        let result = seed().deserialize_compact_objects(&mut deserializer);
+        let error = result.expect_err("compact objects").to_string();
+        assert!(error.contains(want), "{error}");
     }
 }
