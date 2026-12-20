@@ -1,0 +1,126 @@
+use super::*;
+use crate::test_support::{dec, MAX};
+
+#[test]
+fn checked_is_exact_or_rounds_half_even_to_34_digits() {
+    use DecimalOp::{Add, Div, Mul, Pow, Rem, Sub};
+    #[rustfmt::skip]
+    let cases = [
+        ("0.10000000000000001", Add, "0", "0.10000000000000001"),
+        ("123456789012345678901234567.1", Add, "1", "123456789012345678901234568.1"),
+        ("0.3", Sub, "0.1", "0.2"),
+        ("1.1", Mul, "1.1", "1.21"),
+        ("1", Div, "3", "0.3333333333333333333333333333333333"),
+        ("2", Div, "3", "0.6666666666666666666666666666666667"),
+        // A tie rounds to the even coefficient, and a carry past 34 digits moves the exponent.
+        ("1234567890123456789012345678901234", Add, "0.5", "1234567890123456789012345678901234"),
+        ("1234567890123456789012345678901235", Add, "0.5", "1234567890123456789012345678901236"),
+        ("9999999999999999999999999999999999", Add, "1", "1e34"),
+        // Below the smallest subnormal, a result rounds to zero or to it, half-even.
+        ("1e-6176", Div, "2", "0"),
+        ("3e-6176", Div, "2", "2e-6176"),
+        ("7", Rem, "3", "1"),
+        ("-7", Rem, "3", "-1"),
+        ("7.5", Rem, "2", "1.5"),
+        // The integer quotient has more than 34 digits; the remainder is still exact.
+        ("1e100", Rem, "7", "4"),
+        ("-1e100", Rem, "7", "-4"),
+        ("1e6000", Rem, "9999999999999999999999999999999999", "1e16"),
+        ("2", Pow, "10", "1024"),
+        ("-2", Pow, "3", "-8"),
+        ("-2", Pow, "2", "4"),
+        ("10", Pow, "-2", "0.01"),
+        ("4", Pow, "0.5", "2"),
+        ("0", Pow, "0", "1"),
+    ];
+    for (lhs, op, rhs, want) in cases {
+        assert_eq!(
+            dec(lhs).checked(op, dec(rhs)),
+            Ok(dec(want)),
+            "{lhs} {op:?} {rhs}"
+        );
+    }
+}
+
+#[test]
+fn checked_reports_an_overflow_or_an_undefined_result() {
+    use DecimalOp::{Add, Div, Mul, Pow, Rem};
+    use NumberOpError::{Overflow, Undefined};
+    let cases = [
+        (MAX, Add, "1e6111", Overflow),
+        ("1e6144", Mul, "10", Overflow),
+        ("10", Pow, "6145", Overflow),
+        ("1", Div, "0", Undefined),
+        ("0", Div, "0", Undefined),
+        ("1", Rem, "0", Undefined),
+        ("0", Pow, "-1", Undefined),
+        ("-2", Pow, "0.5", Undefined),
+    ];
+    for (lhs, op, rhs, want) in cases {
+        assert_eq!(
+            dec(lhs).checked(op, dec(rhs)),
+            Err(want),
+            "{lhs} {op:?} {rhs}"
+        );
+    }
+}
+
+#[test]
+fn to_integral_rounds_in_the_direction_of_the_mode() {
+    use IntegralMode::{Ceiling, Floor, TowardZero};
+    let cases = [
+        ("1.5", Ceiling, "2"),
+        ("1.5", Floor, "1"),
+        ("-1.5", Ceiling, "-1"),
+        ("-1.5", Floor, "-2"),
+        ("-1.5", TowardZero, "-1"),
+        ("1e400", Floor, "1e400"),
+        (
+            "123456789012345678901234567.1",
+            Floor,
+            "123456789012345678901234567",
+        ),
+    ];
+    for (value, mode, want) in cases {
+        assert_eq!(dec(value).to_integral(mode), dec(want), "{value} {mode:?}");
+    }
+}
+
+#[test]
+fn sqrt_rounds_correctly_and_is_undefined_below_zero() {
+    let cases = [
+        ("2", "1.414213562373095048801688724209698"),
+        ("0.01", "0.1"),
+        ("1e400", "1e200"),
+    ];
+    for (value, want) in cases {
+        assert_eq!(dec(value).sqrt(), Ok(dec(want)), "sqrt({value})");
+    }
+    assert_eq!(dec("-1").sqrt(), Err(NumberOpError::Undefined));
+}
+
+#[test]
+fn pow_rounds_the_exact_power_once() {
+    // Each expected value is the exact power rounded once to 34 digits (Python's decimal).
+    #[rustfmt::skip]
+    let cases = [
+        ("4315863744494171011195198494291852E-33", "2", "18.62667986103924703735055556510087"),
+        ("9126579321635787560721658852918029E-33", "2", "83.29445011410995224986687287008493"),
+        ("7455808776394022849774325163056027E-33", "3", "414.4615841625162394274114673598247"),
+        ("880.804", "-8", "2.760360309319059909205351519451371e-24"),
+        ("1.000000000000000000000000006929013", "3.5", "1.000000000000000000000000024251546"),
+        // Exact ties: 5^49 has 35 digits and ends in 5, so it rounds to the even neighbour.
+        ("5", "49", "1.776356839400250464677810668945312e34"),
+        ("0.5", "49", "1.776356839400250464677810668945312e-15"),
+        ("2", "-49", "1.776356839400250464677810668945312e-15"),
+        ("3125", "9.8", "1.776356839400250464677810668945312e34"),
+        ("25", "24.5", "1.776356839400250464677810668945312e34"),
+    ];
+    for (base, power, want) in cases {
+        assert_eq!(
+            dec(base).checked(DecimalOp::Pow, dec(power)),
+            Ok(dec(want)),
+            "{base} ** {power}"
+        );
+    }
+}
