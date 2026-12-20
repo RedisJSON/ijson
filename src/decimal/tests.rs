@@ -1,4 +1,3 @@
-use super::float::f64_shortest_text;
 use super::*;
 use crate::test_support::{
     bid, classified, dec, exact, exponent_text, hash_of, random_decimal, random_finite_f64, Exact,

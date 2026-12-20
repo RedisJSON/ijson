@@ -1,6 +1,5 @@
 use std::convert::TryFrom;
 use std::fmt::{self, Formatter};
-use std::marker::PhantomData;
 
 use serde::de::{
     DeserializeSeed, EnumAccess, Error as SError, Expected, IntoDeserializer, MapAccess, SeqAccess,
@@ -9,6 +8,7 @@ use serde::de::{
 use serde::{forward_to_deserialize_any, Deserialize, Deserializer};
 use serde_json::error::Error;
 
+use crate::parse::NumberScanner;
 use crate::{DestructuredRef, FloatType, IArray, INumber, IObject, IString, IValue, NumberRepr};
 
 /// How an error names a decimal: "invalid type: decimal number, expected ...".
@@ -52,6 +52,27 @@ impl IValueDeserSeed {
         deserializer.deserialize_any(ValueVisitor {
             fpha_config: self.fpha_config,
             buffers: Some(&mut buffers),
+            numbers: None,
+            is_lossy_element: false,
+        })
+    }
+
+    /// [`Self::deserialize_compact_objects`], with `numbers` finding the text of each number in
+    /// the text `deserializer` reads.
+    pub(crate) fn deserialize_with_numbers<'de, D>(
+        self,
+        deserializer: D,
+        numbers: &NumberScanner<'_>,
+    ) -> Result<IValue, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut buffers = Vec::new();
+        deserializer.deserialize_any(ValueVisitor {
+            fpha_config: self.fpha_config,
+            buffers: Some(&mut buffers),
+            numbers: Some(numbers),
+            is_lossy_element: false,
         })
     }
 }
@@ -114,6 +135,7 @@ impl<'de> Deserialize<'de> for IArray {
         deserializer.deserialize_seq(ArrayVisitor {
             fpha_config: None,
             buffers: None,
+            numbers: None,
         })
     }
 }
@@ -126,6 +148,7 @@ impl<'de> Deserialize<'de> for IObject {
         deserializer.deserialize_map(ObjectVisitor {
             fpha_config: None,
             buffers: None,
+            numbers: None,
         })
     }
 }
@@ -136,6 +159,10 @@ struct ValueVisitor<'a> {
     // Maps are popped when needed and returned after use; indices do not identify
     // JSON objects or nesting levels. None selects ordinary deserialization.
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
+    /// Finds each number's text in the input; `None` takes serde's f64 as it is.
+    numbers: Option<&'a NumberScanner<'a>>,
+    /// An element of an FPHA float array: the push rounds a number to the element type.
+    is_lossy_element: bool,
 }
 
 impl ValueVisitor<'_> {
@@ -143,6 +170,8 @@ impl ValueVisitor<'_> {
         ValueVisitor {
             fpha_config,
             buffers: None,
+            numbers: None,
+            is_lossy_element: false,
         }
     }
 }
@@ -173,16 +202,37 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 
     #[inline]
     fn visit_i64<E: SError>(self, value: i64) -> Result<IValue, E> {
+        if let Some(numbers) = self.numbers {
+            numbers.skip();
+        }
         Ok(value.into())
     }
 
     #[inline]
     fn visit_u64<E: SError>(self, value: u64) -> Result<IValue, E> {
+        if let Some(numbers) = self.numbers {
+            numbers.skip();
+        }
         Ok(value.into())
     }
 
     #[inline]
     fn visit_f64<E: SError>(self, value: f64) -> Result<IValue, E> {
+        match self.numbers {
+            Some(numbers) if self.is_lossy_element && numbers.can_skip_lossy(value) => {
+                numbers.skip();
+                Ok(value.into())
+            }
+            Some(numbers) => numbers.classify(value).map_err(E::custom),
+            None => Ok(value.into()),
+        }
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: SError>(self, value: &'de str) -> Result<IValue, E> {
+        if let Some(numbers) = self.numbers {
+            numbers.skip_past(value);
+        }
         Ok(value.into())
     }
 
@@ -222,6 +272,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         ArrayVisitor {
             fpha_config: self.fpha_config,
             buffers: self.buffers,
+            numbers: self.numbers,
         }
         .visit_seq(visitor)
         .map(Into::into)
@@ -234,6 +285,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         ObjectVisitor {
             fpha_config: self.fpha_config,
             buffers: self.buffers,
+            numbers: self.numbers,
         }
         .visit_map(visitor)
         .map(Into::into)
@@ -304,9 +356,58 @@ impl<'de> Visitor<'de> for StringVisitor {
     }
 }
 
+/// An object key, which the number scanner skips past when serde borrows it from the text.
+struct KeySeed<'a>(Option<&'a NumberScanner<'a>>);
+
+impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
+    type Value = IString;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<IString, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for KeySeed<'_> {
+    type Value = IString;
+
+    fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
+        StringVisitor.expecting(formatter)
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: SError>(self, value: &'de str) -> Result<IString, E> {
+        if let Some(numbers) = self.0 {
+            numbers.skip_past(value);
+        }
+        StringVisitor.visit_str(value)
+    }
+
+    #[inline]
+    fn visit_str<E: SError>(self, value: &str) -> Result<IString, E> {
+        StringVisitor.visit_str(value)
+    }
+
+    #[inline]
+    fn visit_string<E: SError>(self, value: String) -> Result<IString, E> {
+        StringVisitor.visit_string(value)
+    }
+
+    fn visit_bytes<E: SError>(self, value: &[u8]) -> Result<IString, E> {
+        StringVisitor.visit_bytes(value)
+    }
+
+    fn visit_byte_buf<E: SError>(self, value: Vec<u8>) -> Result<IString, E> {
+        StringVisitor.visit_byte_buf(value)
+    }
+}
+
 struct ArrayVisitor<'a> {
     fpha_config: Option<FPHAConfig>,
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
+    numbers: Option<&'a NumberScanner<'a>>,
 }
 
 impl<'de> Visitor<'de> for ArrayVisitor<'_> {
@@ -321,12 +422,22 @@ impl<'de> Visitor<'de> for ArrayVisitor<'_> {
     where
         V: SeqAccess<'de>,
     {
+        let lossy_type = self.fpha_config.map(|config| config.fpha_type);
         let mut arr = IArray::with_capacity(visitor.size_hint().unwrap_or(0))
             .map_err(|_| SError::custom("Failed to allocate array"))?;
-        while let Some(v) = visitor.next_element_seed(ValueVisitor {
-            fpha_config: self.fpha_config,
-            buffers: self.buffers.as_deref_mut(),
-        })? {
+        loop {
+            // A number is rounded to the array's type only while the array has it.
+            let is_lossy_element =
+                lossy_type.is_some_and(|float_type| arr.pushes_as_fp_type(float_type));
+            let Some(v) = visitor.next_element_seed(ValueVisitor {
+                fpha_config: self.fpha_config,
+                buffers: self.buffers.as_deref_mut(),
+                numbers: self.numbers,
+                is_lossy_element,
+            })?
+            else {
+                break;
+            };
             match self.fpha_config {
                 Some(FPHAConfig { fpha_type }) => arr.push_with_fp_type(v, fpha_type),
                 None => arr.push(v).map_err(Into::into),
@@ -340,6 +451,7 @@ impl<'de> Visitor<'de> for ArrayVisitor<'_> {
 struct ObjectVisitor<'a> {
     fpha_config: Option<FPHAConfig>,
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
+    numbers: Option<&'a NumberScanner<'a>>,
 }
 
 impl<'de> Visitor<'de> for ObjectVisitor<'_> {
@@ -360,10 +472,12 @@ impl<'de> Visitor<'de> for ObjectVisitor<'_> {
             let mut indexed_entries: Option<ObjectBuffer> = None;
             // Nested values reuse the same pool, but each active object owns its entries.
             while let Some((key, value)) = map_access.next_entry_seed(
-                PhantomData::<IString>,
+                KeySeed(self.numbers),
                 ValueVisitor {
                     fpha_config: self.fpha_config,
                     buffers: Some(&mut *buffer_pool),
+                    numbers: self.numbers,
+                    is_lossy_element: false,
                 },
             )? {
                 let entries_map = match &mut indexed_entries {
@@ -416,10 +530,12 @@ impl<'de> Visitor<'de> for ObjectVisitor<'_> {
         let mut object = IObject::with_capacity(map_access.size_hint().unwrap_or(0))
             .map_err(|_| SError::custom("Failed to allocate object"))?;
         while let Some((key, value)) = map_access.next_entry_seed(
-            PhantomData::<IString>,
+            KeySeed(self.numbers),
             ValueVisitor {
                 fpha_config: self.fpha_config,
                 buffers: None,
+                numbers: self.numbers,
+                is_lossy_element: false,
             },
         )? {
             object

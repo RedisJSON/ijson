@@ -101,7 +101,12 @@ method `INumber::has_decimal_point()`. That said, calling `to_i32` on
 
 `INumber` can store any number representable with an `f64`, `i64` or `u64`, and
 any other JSON number as an IEEE 754 decimal128 (`Decimal`): 34 significant
-digits, rounded half-even, with exponents from -6176 to 6111.
+digits, rounded half-even, with exponents from -6176 to 6111. `ijson::parse_str`
+reads each number's text: an int stays an int; any other number is an `f64` when
+the f64's shortest text has the literal's value, else a decimal, so
+`0.10000000000000001` and `1e400` keep their value. A serde `Deserializer`
+hands over each number as serde's `f64` instead: `serde_json::from_str::<IValue>`
+reads `0.10000000000000001` back as `0.1`.
 
 Any number representable with an `i8` or a `u8` can be stored in an `INumber`
 without a heap allocation (so JSON byte arrays are relatively efficient).

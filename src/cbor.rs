@@ -1365,7 +1365,8 @@ mod tests {
             "1.000000000000000001e18",
             "12345678901234567890.0",
         ] {
-            let value = decimal_value(text);
+            let value =
+                crate::parse_str(text, None, crate::RecursionLimit::Default).expect("a decimal");
             assert!(value.as_number().is_some_and(INumber::is_decimal), "{text}");
 
             let decoded = decode(&encode(&value)).expect("decodes");
