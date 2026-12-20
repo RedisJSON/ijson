@@ -4,6 +4,9 @@ use std::fmt::Write as _;
 
 use serde_json::ser::{CompactFormatter, Formatter as _};
 
+use crate::number::{INumber, NumberRepr};
+
+use super::repr::digit_count;
 use super::text::TextBuffer;
 use super::Decimal;
 
@@ -11,6 +14,38 @@ use super::Decimal;
 pub(crate) const MAX_SHORTEST_DIGITS: u32 = 17;
 
 impl Decimal {
+    /// The decimal equal to a number: ints and u64 exactly, an f64 through the shortest text
+    /// serde_json writes for it (the number a user sees, not its binary expansion), a decimal
+    /// unchanged. `None` iff the f64 is not finite.
+    #[must_use]
+    pub fn of(number: NumberRepr) -> Option<Self> {
+        match number {
+            NumberRepr::Int(value) => {
+                Self::rounded(value < 0, u128::from(value.unsigned_abs()), false, 0)
+            }
+            NumberRepr::UInt(value) => Self::rounded(false, u128::from(value), false, 0),
+            NumberRepr::Float(value) => Self::from_f64(value),
+            NumberRepr::Decimal(value) => Some(value),
+        }
+    }
+
+    /// Classifies the value into the number it is stored as: an f64 when `self` is zero or the
+    /// shortest text of an f64 (`0.1`, `15`, `1e23`), a decimal otherwise.
+    #[must_use]
+    pub fn into_inumber(self) -> INumber {
+        let parts = self.parts();
+        if parts.coefficient == 0 {
+            return INumber::new_f64(if parts.is_negative { -0.0 } else { 0.0 });
+        }
+        if digit_count(parts.coefficient) <= MAX_SHORTEST_DIGITS {
+            let nearest = self.to_f64_lossy();
+            if nearest.is_finite() && nearest != 0.0 && Self::from_f64(nearest) == Some(self) {
+                return INumber::new_f64(nearest);
+            }
+        }
+        INumber::new_decimal(self)
+    }
+
     /// The nearest f64 (half-even), ±infinity beyond the f64 range.
     #[must_use]
     pub fn to_f64_lossy(self) -> f64 {
@@ -57,6 +92,23 @@ impl Decimal {
             magnitude
         })
     }
+
+    /// The decimal equal to the text serde_json writes for an f64.
+    fn from_f64(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        f64_shortest_text(value, &mut zmij::Buffer::new())
+            .parse()
+            .ok()
+    }
+}
+
+/// The shortest round-trip text of a finite f64, for its value: its digits are the ones serde_json
+/// writes whichever formatter it links (ryu or zmij), but not always its layout, so printing
+/// takes [`f64_json_text`]. Formatting into zmij's buffer skips copying the text out of it.
+pub(crate) fn f64_shortest_text(value: f64, buf: &mut zmij::Buffer) -> &str {
+    buf.format_finite(value)
 }
 
 /// The text the linked serde_json writes for an f64: its shortest round-trip digits, in the

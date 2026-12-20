@@ -60,7 +60,7 @@ impl_le_bytes!(
 );
 
 use crate::array::ArraySliceRef;
-use crate::{DestructuredRef, IArray, INumber, IObject, IString, IValue};
+use crate::{Decimal, DestructuredRef, IArray, INumber, IObject, IString, IValue, NumberRepr};
 
 mod stream;
 pub use stream::{
@@ -79,6 +79,9 @@ use tag::{
 /// Private CBOR tag for BF16 arrays (no RFC 8746 standard tag exists for BF16).
 const TAG_BF16_LE: u64 = 0x10000;
 
+/// RFC 8949 decimal fraction: `[exponent, mantissa]`, value mantissa * 10^exponent.
+const TAG_DECIMAL_FRACTION: u64 = 4;
+
 /// CBOR tag that defines a stream string: it wraps the text, which takes the next ID.
 pub(crate) const TAG_DEF: u64 = 6;
 
@@ -86,6 +89,11 @@ pub(crate) const TAG_DEF: u64 = 6;
 pub(crate) const TAG_REF: u64 = 7;
 
 const MAX_DEPTH: u32 = 128;
+
+/// CBOR nesting a leaf's encoding adds below the deepest logical value: a tag 4 decimal fraction
+/// is a tag, its `[exponent, mantissa]` pair and a bignum tag. ciborium counts each one, so its
+/// limit allows them; the logical depth stays at `MAX_DEPTH`.
+const LEAF_ENCODING_DEPTH: u32 = 3;
 
 /// Error returned when CBOR decoding fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,12 +181,20 @@ fn string_to_cbor(value: &IString) -> Value {
 
 #[cfg(test)]
 fn number_to_cbor(n: &INumber) -> Value {
-    if n.has_decimal_point() {
-        Value::Float(n.to_f64().unwrap())
-    } else if let Some(i) = n.to_i64() {
-        Value::Integer(Integer::from(i))
-    } else {
-        Value::Integer(Integer::from(n.to_u64().unwrap()))
+    match n.repr() {
+        NumberRepr::Int(i) => Value::Integer(Integer::from(i)),
+        NumberRepr::UInt(u) => Value::Integer(Integer::from(u)),
+        NumberRepr::Float(v) => Value::Float(v),
+        NumberRepr::Decimal(d) => {
+            let (exponent, mantissa) = d.exponent_and_mantissa();
+            Value::Tag(
+                TAG_DECIMAL_FRACTION,
+                Box::new(Value::Array(vec![
+                    Value::Integer(Integer::from(exponent)),
+                    Value::from(mantissa),
+                ])),
+            )
+        }
     }
 }
 
@@ -295,15 +311,16 @@ impl<W: WriteStrings> serde::Serialize for EncodedValue<'_, W> {
         match self.value.destructure_ref() {
             DestructuredRef::Null => serializer.serialize_unit(),
             DestructuredRef::Bool(value) => serializer.serialize_bool(value),
-            DestructuredRef::Number(value) => {
-                if value.has_decimal_point() {
-                    serializer.serialize_f64(value.to_f64().unwrap())
-                } else if let Some(value) = value.to_i64() {
-                    serializer.serialize_i64(value)
-                } else {
-                    serializer.serialize_u64(value.to_u64().unwrap())
+            DestructuredRef::Number(value) => match value.repr() {
+                NumberRepr::Int(value) => serializer.serialize_i64(value),
+                NumberRepr::UInt(value) => serializer.serialize_u64(value),
+                NumberRepr::Float(value) => serializer.serialize_f64(value),
+                NumberRepr::Decimal(value) => {
+                    let (exponent, mantissa) = value.exponent_and_mantissa();
+                    ciborium::tag::RequireAny(TAG_DECIMAL_FRACTION, (exponent, mantissa))
+                        .serialize(serializer)
                 }
-            }
+            },
             DestructuredRef::String(value) => {
                 EncodedString(value, self.strings).serialize(serializer)
             }
@@ -771,7 +788,7 @@ fn decode_one_value(
     refs: StringRefs<'_>,
 ) -> Result<IValue, CborDecodeError> {
     let recursion_limit = if limit_depth {
-        MAX_DEPTH as usize
+        (MAX_DEPTH + LEAF_ENCODING_DEPTH) as usize
     } else {
         usize::MAX
     };
@@ -817,8 +834,54 @@ fn leaf_to_ivalue(val: Value) -> Result<IValue, CborDecodeError> {
                 Err(CborDecodeError::InvalidValue)
             }
         }
+        Value::Tag(TAG_DECIMAL_FRACTION, inner) => decode_decimal_fraction(*inner),
         Value::Tag(tag, inner) => decode_typed_array(tag, *inner),
         _ => Err(CborDecodeError::InvalidValue),
+    }
+}
+
+/// A tag 4 `[exponent, mantissa]`, rounded and classified as the JSON text of its value is.
+fn decode_decimal_fraction(inner: Value) -> Result<IValue, CborDecodeError> {
+    let Value::Array(pair) = inner else {
+        return Err(CborDecodeError::InvalidValue);
+    };
+    let Ok([Value::Integer(exponent), mantissa]) = <[Value; 2]>::try_from(pair) else {
+        return Err(CborDecodeError::InvalidValue);
+    };
+    let exponent = i64::try_from(exponent).map_err(|_| CborDecodeError::InvalidValue)?;
+    let (is_negative, magnitude) =
+        signed_magnitude(mantissa).ok_or(CborDecodeError::InvalidValue)?;
+    Decimal::from_coefficient(is_negative, magnitude, exponent)
+        .map(|value| value.into_inumber().into())
+        .map_err(|_| CborDecodeError::InvalidValue)
+}
+
+/// The sign and magnitude of an integer or a bignum (tag 2: n, tag 3: -1 - n) up to 2^128.
+/// Inside a `Value`, ciborium leaves bignums tagged.
+fn signed_magnitude(value: Value) -> Option<(bool, u128)> {
+    let (tag, bytes) = match value {
+        Value::Integer(integer) => {
+            let integer = i128::from(integer);
+            return Some((integer < 0, integer.unsigned_abs()));
+        }
+        Value::Tag(tag @ (tag::BIGPOS | tag::BIGNEG), inner) => match *inner {
+            Value::Bytes(bytes) => (tag, bytes),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let leading_zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+    let digits = &bytes[leading_zeros..];
+    if digits.len() > size_of::<u128>() {
+        return None;
+    }
+    let n = digits
+        .iter()
+        .fold(0_u128, |n, &byte| (n << 8) | u128::from(byte));
+    if tag == tag::BIGPOS {
+        Some((false, n))
+    } else {
+        n.checked_add(1).map(|magnitude| (true, magnitude))
     }
 }
 
@@ -860,6 +923,8 @@ where
 mod tests {
     use super::*;
     use crate::array::ArraySliceRef;
+    use crate::test_support::decimal_value;
+    use crate::test_support::documents_with_decimals;
     use crate::IValueDeserSeed;
     use serde::de::DeserializeSeed;
 
@@ -1104,6 +1169,25 @@ mod tests {
     }
 
     #[test]
+    fn a_decimal_leaf_decodes_at_every_depth_a_float_leaf_does() {
+        use crate::test_support::{nested_in_objects, number_leaves};
+        for depth in 124..=130 {
+            let [float, decimals @ ..] = number_leaves();
+            let float_decodes = decode(&encode(&nested_in_objects(float, depth))).is_ok();
+            for leaf in decimals {
+                let document = nested_in_objects(leaf, depth);
+
+                let decoded = decode(&encode(&document));
+
+                assert_eq!(decoded.is_ok(), float_decodes, "depth {depth}");
+                if let Ok(decoded) = decoded {
+                    assert_eq!(encode(&decoded), encode(&document), "depth {depth}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_optional_depth_limit() {
         let mut value = IValue::NULL;
         for _ in 0..300 {
@@ -1175,5 +1259,212 @@ mod tests {
             Err(CborDecodeError::CastError),
             "F16 typed array with 5 bytes (not a multiple of 2) must be rejected"
         );
+    }
+
+    fn cbor_tree(bytes: &[u8]) -> Value {
+        ciborium::from_reader(bytes).expect("encode writes well-formed CBOR")
+    }
+
+    #[test]
+    fn a_scalar_decimal_round_trips_as_a_tag_4_decimal_fraction() {
+        // (text, exponent, mantissa); a mantissa beyond u64 is a bignum.
+        let cases: [(&str, i64, i128); 3] = [
+            ("0.10000000000000001", -17, 10000000000000001),
+            ("-0.10000000000000001", -17, -10000000000000001),
+            (
+                "123456789012345678901234567.1",
+                -1,
+                1234567890123456789012345671,
+            ),
+        ];
+        for (text, exponent, mantissa) in cases {
+            let value = decimal_value(text);
+            let fraction = vec![
+                Value::Integer(Integer::from(exponent)),
+                Value::from(mantissa),
+            ];
+            let want = Value::Tag(TAG_DECIMAL_FRACTION, Box::new(Value::Array(fraction)));
+
+            assert_eq!(cbor_tree(&encode(&value)), want, "{text}");
+            let plain = decode(&encode(&value)).expect("decodes");
+            let compressed = decode_compressed(&encode_compressed(&value)).expect("decodes");
+            assert_eq!(encode(&plain), encode(&value), "{text}");
+            assert_eq!(encode(&compressed), encode(&value), "{text}");
+        }
+        for (document, text) in documents_with_decimals() {
+            let decoded = decode(&encode(&document)).expect("decodes");
+            assert_eq!(encode(&decoded), encode(&document), "{text}");
+            assert_eq!(decoded, document, "{text}");
+        }
+    }
+
+    fn cbor_bytes(tree: &Value) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(tree, &mut bytes).expect("a Value serializes");
+        bytes
+    }
+
+    fn decimal_fraction(exponent: Value, mantissa: Value) -> Vec<u8> {
+        cbor_bytes(&Value::Tag(
+            TAG_DECIMAL_FRACTION,
+            Box::new(Value::Array(vec![exponent, mantissa])),
+        ))
+    }
+
+    #[test]
+    fn a_tag_4_decimal_fraction_from_another_encoder_decodes_like_the_text_of_its_value() {
+        // (exponent, mantissa, the same value as JSON text)
+        let cases: [(i64, i128, &str); 7] = [
+            (-1, 15, "1.5"),
+            (2, 1, "100"),
+            (-1, 10, "1"),
+            (-17, 10000000000000001, "0.10000000000000001"),
+            // Beyond 34 digits the mantissa rounds half-even, as the text does.
+            (
+                0,
+                123456789012345678901234567890123456789,
+                "123456789012345678901234567890123456789",
+            ),
+            (i64::MIN, 1, "1e-7000"),
+            (-7000, -1, "-1e-7000"),
+        ];
+        for (exponent, mantissa, text) in cases {
+            let bytes = decimal_fraction(
+                Value::Integer(Integer::from(exponent)),
+                Value::from(mantissa),
+            );
+            let want = IValue::from(crate::test_support::classified(text));
+            let decoded = decode(&bytes).expect("decodes");
+            assert_eq!(encode(&decoded), encode(&want), "{exponent} {mantissa}");
+        }
+        // Bignum mantissas: tag 2 is n, tag 3 is -1 - n, and leading zero bytes are allowed.
+        let bignum = |tag: u64, bytes: Vec<u8>| Value::Tag(tag, Box::new(Value::Bytes(bytes)));
+        let mut leading_zeros = vec![0; 20];
+        leading_zeros.push(15);
+        let bignums = [
+            (bignum(tag::BIGPOS, leading_zeros), "15"),
+            (bignum(tag::BIGNEG, vec![14]), "-15"),
+            (
+                bignum(tag::BIGNEG, vec![0xFF; 15]),
+                "-1329227995784915872903807060280344576",
+            ),
+        ];
+        for (mantissa, text) in bignums {
+            let bytes = decimal_fraction(Value::Integer(Integer::from(-1)), mantissa);
+            let want = IValue::from(crate::test_support::classified(&format!("{text}e-1")));
+            let decoded = decode(&bytes).expect("decodes");
+            assert_eq!(encode(&decoded), encode(&want), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_integral_decimal_scalar_round_trips_as_a_decimal() {
+        for text in [
+            "1000000000000000001.0",
+            "-1000000000000000001.0",
+            "1.000000000000000001e18",
+            "12345678901234567890.0",
+        ] {
+            let value = decimal_value(text);
+            assert!(value.as_number().is_some_and(INumber::is_decimal), "{text}");
+
+            let decoded = decode(&encode(&value)).expect("decodes");
+
+            assert_eq!(encode(&decoded), encode(&value), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_tag_4_integer_decodes_classified_like_any_fraction() {
+        let cases = [
+            (1_000_000_000_000_000_100_i128, "1000000000000000100"),
+            (i128::from(u64::MAX), "18446744073709551615"),
+        ];
+        for (mantissa, text) in cases {
+            let bytes = decimal_fraction(Value::Integer(Integer::from(0)), Value::from(mantissa));
+            let want = IValue::from(crate::test_support::classified(text));
+
+            let decoded = decode(&bytes).expect("decodes");
+
+            assert_eq!(encode(&decoded), encode(&want), "{mantissa}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_tag_4_decimal_fraction_is_rejected() {
+        let int = |n: i64| Value::Integer(Integer::from(n));
+        let mut cases: Vec<(Vec<u8>, &str)> = vec![
+            (decimal_fraction(int(i64::MAX), int(1)), "overflow"),
+            (decimal_fraction(int(6145), int(1)), "overflow"),
+            (
+                decimal_fraction(
+                    int(i64::MAX),
+                    Value::Tag(
+                        tag::BIGPOS,
+                        Box::new(Value::Bytes(
+                            99_999_999_999_999_999_999_999_999_999_999_995_u128
+                                .to_be_bytes()
+                                .to_vec(),
+                        )),
+                    ),
+                ),
+                "an overflow after a rounding carry",
+            ),
+            (
+                decimal_fraction(Value::Integer(Integer::from(u64::MAX)), int(1)),
+                "an exponent beyond i64",
+            ),
+            (
+                decimal_fraction(Value::Float(1.0), int(1)),
+                "a float exponent",
+            ),
+            (
+                decimal_fraction(int(0), Value::Float(1.0)),
+                "a float mantissa",
+            ),
+            (
+                decimal_fraction(int(0), Value::Text("1".to_owned())),
+                "a text mantissa",
+            ),
+            (
+                decimal_fraction(int(0), Value::Tag(2, Box::new(Value::Bytes(vec![1; 17])))),
+                "a mantissa beyond i128",
+            ),
+            (
+                decimal_fraction(
+                    int(0),
+                    Value::Tag(tag::BIGNEG, Box::new(Value::Text("1".to_owned()))),
+                ),
+                "a bignum of text",
+            ),
+            (
+                decimal_fraction(
+                    int(0),
+                    Value::Tag(tag::BIGNEG, Box::new(Value::Bytes(vec![0xFF; 16]))),
+                ),
+                "a mantissa of -2^128",
+            ),
+            (
+                cbor_bytes(&Value::Tag(TAG_DECIMAL_FRACTION, Box::new(int(1)))),
+                "no array",
+            ),
+            (
+                cbor_bytes(&Value::Tag(
+                    TAG_DECIMAL_FRACTION,
+                    Box::new(Value::Array(vec![int(1)])),
+                )),
+                "one element",
+            ),
+        ];
+        cases.push((
+            cbor_bytes(&Value::Tag(
+                TAG_DECIMAL_FRACTION,
+                Box::new(Value::Array(vec![int(0), int(1), int(2)])),
+            )),
+            "three elements",
+        ));
+        for (bytes, what) in cases {
+            assert!(decode(&bytes).is_err(), "{what}");
+        }
     }
 }

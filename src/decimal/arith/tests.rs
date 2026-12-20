@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::{dec, MAX};
+use crate::NumberRepr;
 
 #[test]
 fn checked_is_exact_or_rounds_half_even_to_34_digits() {
@@ -63,6 +64,31 @@ fn checked_reports_an_overflow_or_an_undefined_result() {
             "{lhs} {op:?} {rhs}"
         );
     }
+}
+
+#[test]
+fn a_result_is_classified_like_a_parse_and_an_f64_operand_is_its_shortest_text() {
+    let sum = dec("0.1").checked(DecimalOp::Add, dec("0.2"));
+    // `to_f64` is `None` for a decimal, so this is an f64.
+    assert_eq!(
+        sum.map(|value| value.into_inumber().to_f64()),
+        Ok(Some(0.3))
+    );
+
+    let operand = Decimal::of(NumberRepr::Float(0.1)).expect("finite");
+    let sum = operand.checked(DecimalOp::Add, dec("0.00000000000000001"));
+    assert_eq!(sum, Ok(dec("0.10000000000000001")));
+}
+
+#[test]
+fn negation_and_abs_flip_and_clear_the_sign() {
+    assert_eq!(-dec("1.5"), dec("-1.5"));
+    assert_eq!(-dec("-1.5"), dec("1.5"));
+    assert_eq!(dec("-1.5").abs(), dec("1.5"));
+    assert_eq!(dec("1.5").abs(), dec("1.5"));
+    // As for f64, the negation of 0 is -0.
+    let negative_zero = (-dec("0")).into_inumber().to_f64().expect("zero is an f64");
+    assert!(negative_zero.is_sign_negative());
 }
 
 #[test]

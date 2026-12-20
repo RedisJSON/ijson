@@ -4,6 +4,8 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
+use crate::number::INumber;
+
 use super::repr::PRECISION;
 use super::Decimal;
 
@@ -163,6 +165,29 @@ impl FromStr for Decimal {
             number.fraction,
             number.exponent,
         )
+    }
+}
+
+impl FromStr for INumber {
+    type Err = ParseDecimalError;
+
+    /// Parses a JSON number (RFC 8259 grammar, no surrounding whitespace) and classifies it as
+    /// a parse does: an integer-shaped number that fits i64 or u64 is that int; any other
+    /// number is classified by [`Decimal::into_inumber`] (`15.0` is the f64 15).
+    fn from_str(text: &str) -> Result<Self, ParseDecimalError> {
+        let decimal: Decimal = text.parse()?;
+        // `-0` is a float, as a parse reads it: the integer 0 would drop the sign.
+        let is_integer_shaped =
+            text != "-0" && !text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
+        if is_integer_shaped {
+            if let Ok(v) = text.parse::<i64>() {
+                return Ok(v.into());
+            }
+            if let Ok(v) = text.parse::<u64>() {
+                return Ok(v.into());
+            }
+        }
+        Ok(decimal.into_inumber())
     }
 }
 

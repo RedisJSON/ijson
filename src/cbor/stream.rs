@@ -591,6 +591,48 @@ mod tests {
     }
 
     #[test]
+    fn documents_with_decimals_round_trip_through_a_stream() {
+        let mut encoder = StreamEncoder::new(config());
+        let mut decoder = StreamDecoder::new();
+        for (document, text) in crate::test_support::documents_with_decimals() {
+            let mut bytes = Vec::new();
+            encoder.encode_into(&mut bytes, &document);
+            let decoded = decoder.decode(&bytes, true).expect("decodes");
+            assert_eq!(crate::encode(&decoded), crate::encode(&document), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_decimal_leaf_decodes_from_a_stream_at_every_depth_a_float_leaf_does() {
+        use crate::test_support::{nested_in_objects, number_leaves};
+        let mut encoder = StreamEncoder::new(config());
+        let mut decoder = StreamDecoder::new();
+        let mut round_trip = |document: &IValue| {
+            let mut bytes = Vec::new();
+            encoder.encode_into(&mut bytes, document);
+            decoder.decode(&bytes, true)
+        };
+        for depth in 124..=130 {
+            let [float, decimals @ ..] = number_leaves();
+            let float_decodes = round_trip(&nested_in_objects(float, depth)).is_ok();
+            for leaf in decimals {
+                let document = nested_in_objects(leaf, depth);
+
+                let decoded = round_trip(&document);
+
+                assert_eq!(decoded.is_ok(), float_decodes, "depth {depth}");
+                if let Ok(decoded) = decoded {
+                    assert_eq!(
+                        crate::encode(&decoded),
+                        crate::encode(&document),
+                        "depth {depth}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn saved_bytes_are_the_exact_difference_from_the_plain_encoding() {
         // Lengths and ids on both sides of each CBOR head size.
         let texts: Vec<String> = [8, 23, 24, 255, 256, 65_535, 65_536]
