@@ -24,12 +24,13 @@ serde_json = "1.0.59"
 
 [dependencies]
 indexmap = "~2.13"
+memchr = "2"
 smallvec = "1"
 hashbrown = "0.13.2"
 dashmap = { version = "5.4", features = ["raw-api"] }
 lazy_static = "1.4.0"
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth", "float_roundtrip"] }
 ctor = { version = "0.1.16", optional = true }
 paste = "1.0.15"
 ciborium = { git = "https://github.com/RedisJSON/ciborium", branch = "main" }

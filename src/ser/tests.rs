@@ -273,6 +273,11 @@ fn to_value_of_raw_number_text_reads_ints_as_ints_and_classifies_the_rest() {
     }
     let document: IValue = serde_json::from_str(r#"{"a":1}"#).expect("valid JSON");
     assert_eq!(to_value_of_raw(r#"{"a":1}"#), document);
+    assert_eq!(
+        to_value_of_raw(r#"{"a":0.10000000000000001}"#),
+        crate::ijson!({"a": (decimal_value("0.10000000000000001"))}),
+        "a document keeps its decimals too"
+    );
 
     let raw = RawValue::from_string("0.10000000000000001".to_owned()).expect("valid JSON");
     let map: BTreeMap<&str, Box<RawValue>> = BTreeMap::from([("n", raw)]);

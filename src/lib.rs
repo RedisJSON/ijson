@@ -59,6 +59,7 @@ pub use value::{
 pub mod cbor;
 mod de;
 pub mod json_writer;
+mod parse;
 mod ser;
 pub use cbor::{
     decode, decode_compressed, decode_with_depth_limit, encode, encode_compressed, encode_into,
@@ -68,6 +69,7 @@ pub use cbor::{
 };
 pub use de::{from_value, FPHAConfig, IValueDeserSeed};
 pub use json_writer::{to_string, to_vec, to_writer, write_json};
+pub use parse::{parse_str, RecursionLimit};
 pub use ser::to_value;
 
 /// Trait to implement defrag allocator

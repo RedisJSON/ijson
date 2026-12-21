@@ -62,3 +62,10 @@ path = "fuzz_targets/fuzz_json_writer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_parse_str"
+path = "fuzz_targets/fuzz_parse_str.rs"
+test = false
+doc = false
+bench = false

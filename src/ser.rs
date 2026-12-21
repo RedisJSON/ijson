@@ -11,6 +11,7 @@ use serde_json::error::Error;
 use crate::{
     array::{ArraySliceRef, TryCollect},
     Decimal, DestructuredRef, IArray, INumber, IObject, IString, IValue, NumberRepr,
+    RecursionLimit,
 };
 
 /// The struct name serde_json gives a `RawValue`; its one field holds the raw JSON text.
@@ -769,14 +770,11 @@ impl SerializeStruct for SerializeStructValue {
     }
 }
 
-/// Reads raw JSON text: a number is classified as its text spells it (an int stays an int,
-/// `15.0` is the f64 15, `0.10000000000000001` a decimal); anything else is a document, which
-/// serde_json reads.
+/// Reads raw JSON text: an integer-shaped number that fits i64 or u64 is that int, any other
+/// number is classified (`15.0` is the f64 15), and anything else is a document, whose numbers
+/// are read the same way.
 fn raw_text_to_value(text: &str) -> Result<IValue, Error> {
-    match text.parse::<INumber>() {
-        Ok(number) => Ok(number.into()),
-        Err(_) => serde_json::from_str(text),
-    }
+    crate::parse_str(text, None, RecursionLimit::Default)
 }
 
 impl SerializeStructVariant for SerializeObjectVariant {

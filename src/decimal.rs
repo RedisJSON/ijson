@@ -11,6 +11,7 @@ mod repr;
 mod text;
 
 pub use arith::{DecimalOp, IntegralMode, NumberOpError};
+pub(crate) use float::{f64_shortest_text, MAX_SHORTEST_DIGITS};
 pub use parse::ParseDecimalError;
 pub use repr::Decimal;
 
