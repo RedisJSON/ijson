@@ -1,6 +1,7 @@
 //! Arithmetic on decimals: exact when the result has at most 34 digits, otherwise rounded
 //! half-even to 34 digits, as a parse rounds.
 
+use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Neg;
@@ -18,6 +19,22 @@ type WideDecimal = dec::Decimal<12>;
 /// to 34 digits: 51 digits, then 111 for a value too close to a rounding boundary to call.
 const POWER_UNITS: usize = 17;
 const RETRY_UNITS: usize = 37;
+
+/// The units (1002 digits) of a last try at a power that still straddles a rounding boundary at
+/// 111 digits and whose exponent rules out an exact tie.
+const DEEP_UNITS: usize = 334;
+
+/// The largest term p or q of a power p / q (in lowest terms) for which `base ** (p / q)` can be
+/// a tie, a 35-digit decimal ending in 5. A tie m = base ** (p / q) needs base = t ** q and
+/// m = t ** p for a rational t. Either t has a factor u > 1 prime to 10, and u ** q divides
+/// base's 34-digit coefficient and u ** p the tie's 35-digit one (q <= 71, p <= 73), or
+/// t = 2^a 5^b with a != b, and q |a - b| is the difference of the powers of 2 and 5 in base's
+/// coefficient (q <= 112) and p |a - b| the power of 5 in the tie's (p <= 50).
+const TIE_TERM_LIMIT: u32 = 112;
+
+/// The units holding `base ** p * midpoint ** q` exactly for p, q up to [`TIE_TERM_LIMIT`]:
+/// (34 + 35) * 112 digits.
+const EXACT_UNITS: usize = 2576;
 
 /// The exponent limits of a power's context, far beyond decimal128's, so that only its final
 /// rounding overflows or underflows.
@@ -192,7 +209,7 @@ impl Decimal {
             Power::Rounded(result) => result,
             Power::Straddles(..) => match power_at::<RETRY_UNITS>(base, rhs) {
                 Power::Rounded(result) => result,
-                Power::Straddles(Ok(below), Ok(above)) => Ok(round_midpoint(below, above)),
+                Power::Straddles(Ok(below), Ok(above)) => resolve_straddle(base, rhs, below, above),
                 // At the overflow boundary the even neighbour is the one that overflows.
                 Power::Straddles(_, above) => above,
             },
@@ -246,6 +263,91 @@ fn power_at<const N: usize>(base: Decimal, power: Decimal) -> Power {
     } else {
         Power::Straddles(below, above)
     }
+}
+
+/// `base ** power` when it still lies within an ulp at 111 digits of the midpoint of its
+/// decimal neighbours `below` and `above`.
+fn resolve_straddle(
+    base: Decimal,
+    power: Decimal,
+    below: Decimal,
+    above: Decimal,
+) -> Result<Decimal, NumberOpError> {
+    match cmp_power_to_midpoint(base, power, below, above) {
+        Some(Ordering::Less) => Ok(below),
+        Some(Ordering::Greater) => Ok(above),
+        Some(Ordering::Equal) => Ok(round_midpoint(below, above)),
+        // No tie is possible, so enough precision decides.
+        None => match power_at::<DEEP_UNITS>(base, power) {
+            Power::Rounded(result) => result,
+            // Within 10^-1000 of a midpoint it is not. Heuristically no decimal128 power comes
+            // closer than about 10^-110: a 34-digit base and power make about 10^75 values of
+            // a given magnitude. Rounded as a tie, the result is at most an ulp off.
+            Power::Straddles(..) => Ok(round_midpoint(below, above)),
+        },
+    }
+}
+
+/// Where `base ** power` lies against the midpoint m of its decimal neighbours `below` and
+/// `above`, decided exactly: for power = p / q, as `base ** p` against `m ** q`, and for
+/// power = -p / q, as 1 against `base ** p * m ** q`. `None` when p or q is beyond
+/// [`TIE_TERM_LIMIT`], or the powers are inexact.
+fn cmp_power_to_midpoint(
+    base: Decimal,
+    power: Decimal,
+    below: Decimal,
+    above: Decimal,
+) -> Option<Ordering> {
+    let (numerator, denominator) = power_terms(power)?;
+    let mut context = power_context::<EXACT_UNITS>();
+    let mut midpoint = dec::Decimal::<EXACT_UNITS>::from(below.to_dec());
+    context.add(
+        &mut midpoint,
+        &dec::Decimal::<EXACT_UNITS>::from(above.to_dec()),
+    );
+    context.div(&mut midpoint, &dec::Decimal::<EXACT_UNITS>::from(2));
+    context.pow(
+        &mut midpoint,
+        &dec::Decimal::<EXACT_UNITS>::from(denominator),
+    );
+    let mut lhs = dec::Decimal::<EXACT_UNITS>::from(base.to_dec());
+    context.pow(&mut lhs, &dec::Decimal::<EXACT_UNITS>::from(numerator));
+    let (lhs, rhs) = if power.parts().is_negative {
+        context.mul(&mut lhs, &midpoint);
+        (dec::Decimal::<EXACT_UNITS>::from(1), lhs)
+    } else {
+        (lhs, midpoint)
+    };
+    if context.status().inexact() {
+        return None;
+    }
+    lhs.partial_cmp(&rhs)
+}
+
+/// The terms p and q of `|power|` = p / q in lowest terms, when both are at most
+/// [`TIE_TERM_LIMIT`].
+fn power_terms(power: Decimal) -> Option<(u32, u32)> {
+    let parts = power.parts();
+    let scale = 10_u128.checked_pow(parts.exponent.unsigned_abs())?;
+    let (numerator, denominator) = if parts.exponent >= 0 {
+        (parts.coefficient.checked_mul(scale)?, 1)
+    } else {
+        let divisor = gcd(parts.coefficient, scale);
+        (parts.coefficient / divisor, scale / divisor)
+    };
+    let term = |term: u128| {
+        u32::try_from(term)
+            .ok()
+            .filter(|&term| term <= TIE_TERM_LIMIT)
+    };
+    Some((term(numerator)?, term(denominator)?))
+}
+
+fn gcd(mut lhs: u128, mut rhs: u128) -> u128 {
+    while rhs != 0 {
+        (lhs, rhs) = (rhs, lhs % rhs);
+    }
+    lhs
 }
 
 /// The midpoint of two neighbouring decimals, rounded half-even.

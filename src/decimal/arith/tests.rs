@@ -115,12 +115,48 @@ fn pow_rounds_the_exact_power_once() {
         ("2", "-49", "1.776356839400250464677810668945312e-15"),
         ("3125", "9.8", "1.776356839400250464677810668945312e34"),
         ("25", "24.5", "1.776356839400250464677810668945312e34"),
+        // (t^2) ** 1.5 = t^3, a 35-digit tie for a t ending in 5: one rounds down, one up.
+        ("104629957951432643379225", "1.5", "3.384418623449884881531773025894412e34"),
+        ("192802557156921180015625", "1.5", "8.465823006929681322144407874804688e34"),
     ];
     for (base, power, want) in cases {
         assert_eq!(
             dec(base).checked(DecimalOp::Pow, dec(power)),
             Ok(dec(want)),
             "{base} ** {power}"
+        );
+    }
+}
+
+#[test]
+fn a_power_is_placed_exactly_against_the_midpoint_of_its_neighbours() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    // 25 ** 24.5 = 5^49 = 17763568394002504646778106689453125, 2 ** -49 = 5^49 * 10^-49.
+    #[rustfmt::skip]
+    let cases = [
+        ("25", "24.5", "1776356839400250464677810668945312e1", "1776356839400250464677810668945313e1", Equal),
+        ("25", "24.5", "1776356839400250464677810668945311e1", "1776356839400250464677810668945312e1", Greater),
+        ("25", "24.5", "1776356839400250464677810668945313e1", "1776356839400250464677810668945314e1", Less),
+        ("2", "-49", "1.776356839400250464677810668945312e-15", "1.776356839400250464677810668945313e-15", Equal),
+        ("2", "-49", "1.776356839400250464677810668945313e-15", "1.776356839400250464677810668945314e-15", Less),
+    ];
+    for (base, power, below, above, want) in cases {
+        assert_eq!(
+            cmp_power_to_midpoint(dec(base), dec(power), dec(below), dec(above)),
+            Some(want),
+            "{base} ** {power} against the midpoint of {below} and {above}"
+        );
+    }
+}
+
+#[test]
+fn a_power_too_long_to_compute_exactly_is_not_placed() {
+    // A tie needs both terms of the power p / q at most 112, see `TIE_TERM_LIMIT`.
+    for power in ["113", "0.0123", "1e-37"] {
+        assert_eq!(
+            cmp_power_to_midpoint(dec("3"), dec(power), dec("1"), dec("2")),
+            None,
+            "3 ** {power}"
         );
     }
 }
