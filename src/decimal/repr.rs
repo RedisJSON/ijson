@@ -10,7 +10,8 @@
 #[repr(transparent)]
 pub struct Decimal([u64; 2]);
 
-// Number cells hold a decimal as two u64 words.
+// Number cells hold a decimal as two u64 words, and Dec128 array cells are 16 bytes from an
+// 8-aligned start.
 const _: () = assert!(size_of::<Decimal>() == 16 && align_of::<Decimal>() <= 8);
 
 /// Significant digits of a decimal128.
@@ -115,6 +116,20 @@ impl Decimal {
 
     pub(super) fn is_zero(self) -> bool {
         self.bits() & COEFFICIENT_MASK == 0
+    }
+
+    /// The finite decimal128 that `bits` encode, reduced. `None` for bits no finite decimal128
+    /// encodes: ±infinity, NaNs, the large-coefficient form (exponent field `11...`, coefficient
+    /// 2^113 and up, which BID reads as zero) and coefficients from 10^34.
+    pub(super) fn from_bits(bits: u128) -> Option<Self> {
+        let biased = (bits >> EXPONENT_SHIFT) & EXPONENT_MASK;
+        let coefficient = bits & COEFFICIENT_MASK;
+        if biased >> 12 == 0b11 || coefficient >= COEFFICIENT_LIMIT {
+            return None;
+        }
+        // Below 3 << 12, so the quantum is in range and nothing rounds.
+        let exponent = i64::try_from(biased).expect("14 bits") + i64::from(MIN_QUANTUM);
+        Self::rounded(bits >> SIGN_SHIFT == 1, coefficient, false, exponent)
     }
 
     /// `[-]coefficient * 10^exponent` when that is reduced as it stands: a coefficient below

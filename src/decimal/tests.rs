@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::{
-    bid, classified, dec, exact, exponent_text, hash_of, random_decimal, random_finite_f64, Exact,
-    MAX, NEG_MAX, PROPERTY_SEED,
+    bid, classified, dec, exact, exponent_text, hash_of, random_decimal, random_finite_f64,
+    refused_bid_cells, Exact, MAX, NEG_MAX, PROPERTY_SEED,
 };
 use crate::{INumber, IValue, NumberRepr};
 use mockalloc::record_allocs;
@@ -370,6 +370,30 @@ fn text_round_trips_give_back_every_decimal_and_float() {
             exact(&classified(&written)),
             Exact::Float(float.to_bits()),
             "{written}"
+        );
+    }
+}
+
+#[test]
+fn from_bid_le_inverts_to_bid_le_and_refuses_what_no_finite_decimal_encodes() {
+    let mut rng = StdRng::seed_from_u64(PROPERTY_SEED);
+    #[rustfmt::skip]
+    let mut decimals: Vec<Decimal> = ["0", "-0", "1e-6176", "-1e6144", MAX, NEG_MAX, "0.10000000000000001"]
+        .into_iter().map(dec).collect();
+    decimals.extend((0..3000).map(|_| random_decimal(&mut rng)));
+    for value in decimals {
+        let decoded = Decimal::from_bid_le(value.to_bid_le()).map(Decimal::to_bid_le);
+        assert_eq!(decoded, Some(value.to_bid_le()), "{value}");
+    }
+    // Another encoder may leave trailing zeros in the coefficient: the cell decodes reduced.
+    let decoded = Decimal::from_bid_le(bid(false, -1, 10)).map(Decimal::to_bid_le);
+    assert_eq!(decoded, Some(bid(false, 0, 1)));
+
+    for (cell, what) in refused_bid_cells() {
+        assert_eq!(
+            Decimal::from_bid_le(cell).map(Decimal::to_bid_le),
+            None,
+            "{what}"
         );
     }
 }

@@ -78,11 +78,12 @@ fn check_literals(leaves: &[Leaf], literals: &[String]) {
 }
 
 fn check_fpha_sibling(literals: &[String], fpha: u8) {
-    let fpha_type = match fpha % 4 {
+    let fpha_type = match fpha % 5 {
         0 => FloatType::F16,
         1 => FloatType::BF16,
         2 => FloatType::F32,
-        _ => FloatType::F64,
+        3 => FloatType::F64,
+        _ => FloatType::Dec128,
     };
     let config = Some(FPHAConfig::new_with_type(fpha_type));
     let array = format!("[{}]", literals.join(","));

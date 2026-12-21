@@ -159,6 +159,14 @@ impl Serialize for IArray {
                 }
                 s.end()
             }
+            // Each cell exactly, as a decimal scalar is.
+            ArraySliceRef::Dec128(slice) => {
+                let mut s = serializer.serialize_seq(Some(slice.len()))?;
+                for &d in slice {
+                    s.serialize_element(&d)?;
+                }
+                s.end()
+            }
             ArraySliceRef::Heterogeneous(_)
             | ArraySliceRef::I8(_)
             | ArraySliceRef::U8(_)

@@ -230,6 +230,10 @@ where
             let shortest = find_shortest_roundtrip_f64(f64::from(v), |p| bf16::from_f64(p) == v);
             write_f64(w, f, shortest)
         }),
+        // Each cell as its exact text, a raw fragment as for a decimal scalar.
+        ArraySliceRef::Dec128(s) => write_seq(w, f, s, |w, f, d| {
+            f.write_raw_fragment(w, d.to_json_text(&mut [0; Decimal::JSON_TEXT_CAPACITY]))
+        }),
     }
 }
 

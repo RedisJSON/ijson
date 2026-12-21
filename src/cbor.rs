@@ -82,6 +82,9 @@ const TAG_BF16_LE: u64 = 0x10000;
 /// RFC 8949 decimal fraction: `[exponent, mantissa]`, value mantissa * 10^exponent.
 const TAG_DECIMAL_FRACTION: u64 = 4;
 
+/// Private tag of a Dec128 array: `Bytes(16 * n)`, one BID little-endian decimal128 per cell.
+const TAG_DEC128_LE: u64 = 0x10001;
+
 /// CBOR tag that defines a stream string: it wraps the text, which takes the next ID.
 pub(crate) const TAG_DEF: u64 = 6;
 
@@ -214,6 +217,9 @@ fn array_to_cbor(a: &IArray) -> Value {
         ArraySliceRef::I64(s) => typed_le_tag(TAG_I64_LE, s),
         ArraySliceRef::U64(s) => typed_le_tag(TAG_U64_LE, s),
         ArraySliceRef::F64(s) => typed_le_tag(TAG_F64_LE, s),
+        ArraySliceRef::Dec128(s) => {
+            Value::Tag(TAG_DEC128_LE, Box::new(Value::Bytes(bid_le_bytes(s))))
+        }
     }
 }
 
@@ -290,6 +296,11 @@ impl serde::Serialize for EncodedBytes<'_> {
     }
 }
 
+/// The cells of a Dec128 array as BID little-endian decimal128s.
+fn bid_le_bytes(cells: &[Decimal]) -> Vec<u8> {
+    cells.iter().flat_map(|cell| cell.to_bid_le()).collect()
+}
+
 fn serialize_typed<T: LeBytes, S: serde::Serializer>(
     tag: u64,
     values: &[T],
@@ -360,6 +371,10 @@ impl<W: WriteStrings> serde::Serialize for EncodedValue<'_, W> {
                 ArraySliceRef::I64(values) => serialize_typed(TAG_I64_LE, values, serializer),
                 ArraySliceRef::U64(values) => serialize_typed(TAG_U64_LE, values, serializer),
                 ArraySliceRef::F64(values) => serialize_typed(TAG_F64_LE, values, serializer),
+                ArraySliceRef::Dec128(values) => {
+                    ciborium::tag::RequireAny(TAG_DEC128_LE, EncodedBytes(&bid_le_bytes(values)))
+                        .serialize(serializer)
+                }
             },
         }
     }
@@ -885,6 +900,25 @@ fn signed_magnitude(value: Value) -> Option<(bool, u128)> {
     }
 }
 
+/// BID little-endian cells; a cell no finite decimal128 encodes refuses the whole array.
+fn decode_dec128_array(bytes: &[u8]) -> Result<IValue, CborDecodeError> {
+    const CELL: usize = size_of::<Decimal>();
+    if !bytes.len().is_multiple_of(CELL) {
+        return Err(CborDecodeError::CastError);
+    }
+    let cells: Vec<Decimal> = bytes
+        .chunks_exact(CELL)
+        .map(|cell| {
+            let cell: [u8; CELL] = cell.try_into().expect("chunks_exact gives whole cells");
+            Decimal::from_bid_le(cell).ok_or(CborDecodeError::InvalidValue)
+        })
+        .collect::<Result<_, _>>()?;
+    // An unclassified decimal keeps the array Dec128 and the cell exact.
+    IArray::from_decimals(cells)
+        .map(Into::into)
+        .map_err(|_| CborDecodeError::AllocError)
+}
+
 fn decode_typed_array(tag: u64, inner: Value) -> Result<IValue, CborDecodeError> {
     let bytes = match inner {
         Value::Bytes(b) => b,
@@ -903,6 +937,7 @@ fn decode_typed_array(tag: u64, inner: Value) -> Result<IValue, CborDecodeError>
         TAG_U64_LE => decode_le_array::<u64>(&bytes),
         TAG_I64_LE => decode_le_array::<i64>(&bytes),
         TAG_F64_LE => decode_le_array::<f64>(&bytes),
+        TAG_DEC128_LE => decode_dec128_array(&bytes),
         other => Err(CborDecodeError::UnknownTag(other)),
     }
 }
@@ -923,8 +958,8 @@ where
 mod tests {
     use super::*;
     use crate::array::ArraySliceRef;
-    use crate::test_support::decimal_value;
     use crate::test_support::documents_with_decimals;
+    use crate::test_support::{dec, decimal_value};
     use crate::IValueDeserSeed;
     use serde::de::DeserializeSeed;
 
@@ -1298,6 +1333,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dec128_array_round_trips_as_bid_cells_under_its_private_tag() {
+        let value = crate::ijson!([(decimal_value("0.10000000000000001")), 0.5]);
+        let cells = [
+            dec("0.10000000000000001").to_bid_le(),
+            dec("0.5").to_bid_le(),
+        ]
+        .concat();
+        let want = Value::Tag(TAG_DEC128_LE, Box::new(Value::Bytes(cells)));
+
+        assert!(matches!(
+            value.as_array().expect("an array").as_slice(),
+            ArraySliceRef::Dec128(_)
+        ));
+        assert_eq!(cbor_tree(&encode(&value)), want);
+        let decoded = decode(&encode(&value)).expect("decodes");
+        assert!(matches!(
+            decoded.as_array().expect("an array").as_slice(),
+            ArraySliceRef::Dec128(_)
+        ));
+        assert_eq!(encode(&decoded), encode(&value));
+
+        // No cells decode to an empty array, as for every typed array tag.
+        let empty = decode(&cbor_bytes(&Value::Tag(
+            TAG_DEC128_LE,
+            Box::new(Value::Bytes(Vec::new())),
+        )));
+        assert_eq!(empty, Ok(IArray::new().into()));
+    }
+
     fn cbor_bytes(tree: &Value) -> Vec<u8> {
         let mut bytes = Vec::new();
         ciborium::into_writer(tree, &mut bytes).expect("a Value serializes");
@@ -1466,6 +1531,21 @@ mod tests {
         ));
         for (bytes, what) in cases {
             assert!(decode(&bytes).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_dec128_array_is_rejected() {
+        let tagged =
+            |bytes: Vec<u8>| cbor_bytes(&Value::Tag(TAG_DEC128_LE, Box::new(Value::Bytes(bytes))));
+        assert_eq!(
+            decode(&tagged(vec![0; 17])),
+            Err(CborDecodeError::CastError)
+        );
+        let one = dec("1").to_bid_le();
+        for (cell, what) in crate::test_support::refused_bid_cells() {
+            let bytes = tagged([one, cell].concat());
+            assert_eq!(decode(&bytes), Err(CborDecodeError::InvalidValue), "{what}");
         }
     }
 }

@@ -14,7 +14,7 @@ use crate::{
     error::AllocError,
     thin::{ThinMut, ThinMutExt, ThinRef, ThinRefExt},
     value::TypeTag,
-    Defrag, DefragAllocator, IValue,
+    Decimal, Defrag, DefragAllocator, IValue, NumberRepr,
 };
 
 /// Tag indicating the type of elements stored in a typed array
@@ -47,6 +47,8 @@ pub enum ArrayTag {
     U64 = 11,
     /// Array contains f64 values
     F64 = 12,
+    /// Array contains decimal128 values ([`Decimal`])
+    Dec128 = 13,
 }
 
 impl Default for ArrayTag {
@@ -66,6 +68,8 @@ pub enum FloatType {
     F32,
     /// F64
     F64,
+    /// Decimal128 ([`Decimal`])
+    Dec128,
 }
 
 impl fmt::Display for FloatType {
@@ -75,6 +79,7 @@ impl fmt::Display for FloatType {
             FloatType::BF16 => write!(f, "BF16"),
             FloatType::F32 => write!(f, "F32"),
             FloatType::F64 => write!(f, "F64"),
+            FloatType::Dec128 => write!(f, "DEC128"),
         }
     }
 }
@@ -88,6 +93,7 @@ impl TryFrom<u8> for FloatType {
             2 => Ok(FloatType::BF16),
             3 => Ok(FloatType::F32),
             4 => Ok(FloatType::F64),
+            5 => Ok(FloatType::Dec128),
             _ => Err(()),
         }
     }
@@ -100,6 +106,7 @@ impl From<FloatType> for ArrayTag {
             FloatType::BF16 => ArrayTag::BF16,
             FloatType::F32 => ArrayTag::F32,
             FloatType::F64 => ArrayTag::F64,
+            FloatType::Dec128 => ArrayTag::Dec128,
         }
     }
 }
@@ -144,20 +151,17 @@ impl ArrayTag {
             (x, y) if x.is_integer() && y.is_float() || x.is_float() && y.is_integer() => {
                 Heterogeneous
             }
-            (x, y) if x.is_float() && y.is_float() => unsafe { x.max_float(y) },
-            (x, y) if x.is_signed_integer() && y.is_signed_integer() => unsafe {
-                x.max_signed_integer(y)
-            },
-            (x, y) if x.is_unsigned_integer() && y.is_unsigned_integer() => unsafe {
+            (x, y) if x.is_float() && y.is_float() => x.max_float(y),
+            (x, y) if x.is_signed_integer() && y.is_signed_integer() => x.max_signed_integer(y),
+            (x, y) if x.is_unsigned_integer() && y.is_unsigned_integer() => {
                 x.max_unsigned_integer(y)
-            },
-            (x, y) if x.is_unsigned_integer() && y.is_signed_integer() => unsafe {
-                x.promote_unsigned(y)
-            },
-            (x, y) if x.is_signed_integer() && y.is_unsigned_integer() => unsafe {
-                y.promote_unsigned(x)
-            },
-            _ => Heterogeneous,
+            }
+            (x, y) if x.is_unsigned_integer() && y.is_signed_integer() => x.promote_unsigned(y),
+            (x, y) if x.is_signed_integer() && y.is_unsigned_integer() => y.promote_unsigned(x),
+            (
+                I8 | U8 | I16 | U16 | F16 | BF16 | I32 | U32 | F32 | I64 | U64 | F64 | Dec128,
+                I8 | U8 | I16 | U16 | F16 | BF16 | I32 | U32 | F32 | I64 | U64 | F64 | Dec128,
+            ) => unreachable!("every typed tag is an integer or a float tag: {self:?}, {other:?}"),
         }
     }
 
@@ -177,47 +181,58 @@ impl ArrayTag {
 
     fn is_float(self) -> bool {
         use ArrayTag::*;
-        matches!(self, F16 | BF16 | F32 | F64)
+        matches!(self, F16 | BF16 | F32 | F64 | Dec128)
     }
 
     // Safety: Both types must be float types
-    unsafe fn max_float(self, other: ArrayTag) -> ArrayTag {
+    fn max_float(self, other: ArrayTag) -> ArrayTag {
         use ArrayTag::*;
         match (self, other) {
-            _ if self == other => self,
+            (F16, F16) | (BF16, BF16) | (F32, F32) | (F64, F64) | (Dec128, Dec128) => self,
             (F16, BF16) | (BF16, F16) => F32,
             (F16 | BF16, F32) | (F32, F16 | BF16) => F32,
             (F16 | BF16 | F32, F64) | (F64, F16 | BF16 | F32) => F64,
-            _ => std::hint::unreachable_unchecked(),
+            // Dec128 tops the float tags: it holds every f64 and every decimal.
+            (F16 | BF16 | F32 | F64, Dec128) | (Dec128, F16 | BF16 | F32 | F64) => Dec128,
+            (Heterogeneous | I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64, _)
+            | (_, Heterogeneous | I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64) => {
+                unreachable!("max_float of a non-float tag: {self:?}, {other:?}")
+            }
         }
     }
 
     // Safety: Both types must be signed integer types
-    unsafe fn max_signed_integer(self, other: ArrayTag) -> ArrayTag {
+    fn max_signed_integer(self, other: ArrayTag) -> ArrayTag {
         use ArrayTag::*;
         match (self, other) {
-            _ if self == other => self,
+            (I8, I8) | (I16, I16) | (I32, I32) | (I64, I64) => self,
             (I8, I16) | (I16, I8) => I16,
             (I8 | I16, I32) | (I32, I8 | I16) => I32,
             (I8 | I16 | I32, I64) | (I64, I8 | I16 | I32) => I64,
-            _ => std::hint::unreachable_unchecked(),
+            (Heterogeneous | U8 | U16 | F16 | BF16 | U32 | F32 | U64 | F64 | Dec128, _)
+            | (_, Heterogeneous | U8 | U16 | F16 | BF16 | U32 | F32 | U64 | F64 | Dec128) => {
+                unreachable!("max_signed_integer of a non-signed tag: {self:?}, {other:?}")
+            }
         }
     }
 
     // Safety: Both types must be unsigned integer types
-    unsafe fn max_unsigned_integer(self, other: ArrayTag) -> ArrayTag {
+    fn max_unsigned_integer(self, other: ArrayTag) -> ArrayTag {
         use ArrayTag::*;
         match (self, other) {
-            _ if self == other => self,
+            (U8, U8) | (U16, U16) | (U32, U32) | (U64, U64) => self,
             (U8, U16) | (U16, U8) => U16,
             (U8 | U16, U32) | (U32, U8 | U16) => U32,
             (U8 | U16 | U32, U64) | (U64, U8 | U16 | U32) => U64,
-            _ => std::hint::unreachable_unchecked(),
+            (Heterogeneous | I8 | I16 | F16 | BF16 | I32 | F32 | I64 | F64 | Dec128, _)
+            | (_, Heterogeneous | I8 | I16 | F16 | BF16 | I32 | F32 | I64 | F64 | Dec128) => {
+                unreachable!("max_unsigned_integer of a non-unsigned tag: {self:?}, {other:?}")
+            }
         }
     }
 
     // Safety: self must be an unsigned integer type, and signed_type must be a signed integer type
-    unsafe fn promote_unsigned(self, signed_type: ArrayTag) -> ArrayTag {
+    fn promote_unsigned(self, signed_type: ArrayTag) -> ArrayTag {
         use ArrayTag::*;
         match (self, signed_type) {
             (U8, I8) => I16,
@@ -225,7 +240,13 @@ impl ArrayTag {
             (U32, I8 | I16 | I32) => I64,
             (U8, I16 | I32 | I64) | (U16, I32 | I64) | (U32, I64) => signed_type,
             (U64, _) => Heterogeneous,
-            _ => std::hint::unreachable_unchecked(),
+            (Heterogeneous | I8 | I16 | F16 | BF16 | I32 | F32 | I64 | F64 | Dec128, _)
+            | (
+                U8 | U16 | U32,
+                Heterogeneous | U8 | U16 | F16 | BF16 | U32 | F32 | U64 | F64 | Dec128,
+            ) => {
+                unreachable!("promote_unsigned of {self:?} and {signed_type:?}")
+            }
         }
     }
 
@@ -240,6 +261,8 @@ impl ArrayTag {
                     .or_else(|| num.to_bf16().map(|_| BF16))
                     .or_else(|| num.to_f32().map(|_| F32))
                     .or_else(|| num.to_f64().map(|_| F64))
+                    // Only a decimal has no exact f64; Dec128 tops the float tags.
+                    .or_else(|| num.is_decimal().then_some(Dec128))
             } else {
                 num.to_i8()
                     .map(|_| I8)
@@ -251,7 +274,8 @@ impl ArrayTag {
                     .or_else(|| num.to_i64().map(|_| I64))
                     .or_else(|| num.to_u64().map(|_| U64))
             }
-            // A decimal has no exact f64, so it fits no typed tag.
+            // Safety: We know the value is a number, and we've checked all possible number types
+            // (so the fallback is never taken; Heterogeneous would hold the value anyway).
             .unwrap_or(Heterogeneous)
         } else {
             Heterogeneous
@@ -288,6 +312,8 @@ pub enum ArraySliceRef<'a> {
     U64(&'a [u64]),
     /// Typed array of f64 values
     F64(&'a [f64]),
+    /// Typed array of decimal128 values
+    Dec128(&'a [Decimal]),
 }
 
 impl<'a> ArraySliceRef<'a> {
@@ -308,6 +334,7 @@ impl<'a> ArraySliceRef<'a> {
             I64(slice) => slice.len(),
             U64(slice) => slice.len(),
             F64(slice) => slice.len(),
+            Dec128(slice) => slice.len(),
         }
     }
 
@@ -333,6 +360,7 @@ impl<'a> ArraySliceRef<'a> {
             Self::I64(_) => I64,
             Self::U64(_) => U64,
             Self::F64(_) => F64,
+            Self::Dec128(_) => Dec128,
         }
     }
 
@@ -364,8 +392,25 @@ impl PartialOrd for ArraySliceRef<'_> {
             (I64(a), I64(b)) => a.partial_cmp(b),
             (U64(a), U64(b)) => a.partial_cmp(b),
             (F64(a), F64(b)) => a.partial_cmp(b),
-            _ => None, // Different types are not comparable
+            (Dec128(a), Dec128(b)) => Some(cmp_dec128_cells(a, b)),
+            // Different types are not comparable
+            (
+                Heterogeneous(_) | I8(_) | U8(_) | I16(_) | U16(_) | F16(_) | BF16(_) | I32(_)
+                | U32(_) | F32(_) | I64(_) | U64(_) | F64(_) | Dec128(_),
+                _,
+            ) => None,
         }
+    }
+}
+
+/// Orders Dec128 cells as the numbers they read back as, so that an unpack to a heterogeneous
+/// array keeps the order: a cell holding 0.1 reads back as the f64 0.1, which is above the decimal
+/// 0.100000000000000001. Only the first pair of cells that differ is read back; when the two
+/// numbers are equal, the cells' own order keeps the result consistent with `==`.
+fn cmp_dec128_cells(a: &[Decimal], b: &[Decimal]) -> Ordering {
+    match a.iter().zip(b).find(|(x, y)| x != y) {
+        Some((&x, &y)) => x.into_inumber().cmp(&y.into_inumber()).then(x.cmp(&y)),
+        None => a.len().cmp(&b.len()),
     }
 }
 
@@ -398,6 +443,8 @@ pub enum ArraySliceMut<'a> {
     U64(&'a mut [u64]),
     /// Typed array of mutable f64 values
     F64(&'a mut [f64]),
+    /// Typed array of mutable decimal128 values
+    Dec128(&'a mut [Decimal]),
 }
 
 macro_rules! from_impl {
@@ -430,6 +477,47 @@ from_impl!(
     (i64, I64),
     (u64, U64),
     (f64, F64),
+    (Decimal, Dec128),
+    (IValue, Heterogeneous)
+);
+
+mod sealed {
+    /// Implemented only by the cell types of [`super::TypedElement`].
+    pub trait Sealed {}
+}
+
+/// The type of the cells of one [`ArrayTag`], so that [`IArray::as_slice_of`] can check the tag.
+/// Sealed: only ijson implements it, and only for the type each tag stores.
+pub trait TypedElement: sealed::Sealed + 'static {
+    /// The tag of an array whose cells are this type.
+    const TAG: ArrayTag;
+}
+
+macro_rules! typed_element_impl {
+    ($(($ty:ty, $tag:ident)),*) => {
+        $(
+            impl sealed::Sealed for $ty {}
+            impl TypedElement for $ty {
+                const TAG: ArrayTag = ArrayTag::$tag;
+            }
+        )*
+    }
+}
+
+typed_element_impl!(
+    (i8, I8),
+    (u8, U8),
+    (i16, I16),
+    (u16, U16),
+    (f16, F16),
+    (bf16, BF16),
+    (i32, I32),
+    (u32, U32),
+    (f32, F32),
+    (i64, I64),
+    (u64, U64),
+    (f64, F64),
+    (Decimal, Dec128),
     (IValue, Heterogeneous)
 );
 
@@ -525,7 +613,8 @@ trait HeaderRef<'a>: ThinRefExt<'a, Header> {
                 U64 => self.as_slice_unchecked::<u64>().into(),
                 F32 => self.as_slice_unchecked::<f32>().into(),
                 F64 => self.as_slice_unchecked::<f64>().into(),
-                _ => self.as_slice_unchecked::<IValue>().into(),
+                Dec128 => self.as_slice_unchecked::<Decimal>().into(),
+                Heterogeneous => self.as_slice_unchecked::<IValue>().into(),
             }
         }
     }
@@ -562,7 +651,8 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
                 U64 => self.as_mut_slice_unchecked::<u64>().into(),
                 F32 => self.as_mut_slice_unchecked::<f32>().into(),
                 F64 => self.as_mut_slice_unchecked::<f64>().into(),
-                _ => self.as_mut_slice_unchecked::<IValue>().into(),
+                Dec128 => self.as_mut_slice_unchecked::<Decimal>().into(),
+                Heterogeneous => self.as_mut_slice_unchecked::<IValue>().into(),
             }
         }
     }
@@ -583,6 +673,8 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
             ($(($tag:ident, $ty:ty)),*) => {
                 match self.type_tag() {
                     Heterogeneous => self.reborrow().array_ptr_mut().add(index).write(item),
+                    Dec128 => self.reborrow().raw_array_ptr_mut().cast::<Decimal>().add(index).write(
+                        dec128_cell(&item).expect("a Dec128 array takes only finite numbers")),
                     $($tag => self.reborrow().raw_array_ptr_mut().cast::<$ty>().add(index).write(
                         paste::paste!(item.[<to_$ty>]()).unwrap()),)*
                 }
@@ -617,7 +709,11 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
                 match self.type_tag() {
                     $($tag => self.reborrow().raw_array_ptr_mut().cast::<$ty>().add(index).write(
                         paste::paste!(item.[<to_ $ty _lossy>]()).unwrap()),)*
-                    _ => unreachable!(),
+                    Dec128 => self.reborrow().raw_array_ptr_mut().cast::<Decimal>().add(index).write(
+                        dec128_cell(&item).expect("FPHA pushes only finite numbers")),
+                    Heterogeneous | I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64 => {
+                        unreachable!("push_with_fp_type gives the array a float tag first")
+                    }
                 }
             }
         }
@@ -641,6 +737,11 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
                     // Safety: We just checked that an item exists
                     let item = match self.type_tag() {
                         Heterogeneous => unsafe { self.reborrow().array_ptr_mut().add(index).read() },
+                        // SAFETY: the cell at `index` exists, and a Dec128 array stores Decimals.
+                        // The cell is classified like a scalar: an f64 cell reads back as the f64.
+                        Dec128 => unsafe {
+                            self.reborrow().raw_array_ptr_mut().cast::<Decimal>().add(index).read()
+                        }.into_inumber().into(),
                         $($tag => unsafe { self.reborrow().raw_array_ptr_mut().cast::<$ty>().add(index).read().into() },)*
                     };
                     Some(item)
@@ -723,6 +824,7 @@ impl ArrayTag {
             I64 => size_of::<i64>(),
             U64 => size_of::<u64>(),
             F64 => size_of::<f64>(),
+            Dec128 => size_of::<Decimal>(),
         }
     }
 }
@@ -817,11 +919,20 @@ impl IArray {
 
         let current_len = self.len();
         if current_len == 0 {
-            let payload_bytes = Self::layout(self.capacity(), self.header().type_tag())
-                .map_err(|_| AllocError)?
-                .size()
-                - std::mem::size_of::<Header>();
+            let layout =
+                Self::layout(self.capacity(), self.header().type_tag()).map_err(|_| AllocError)?;
+            let payload_bytes = layout.size() - std::mem::size_of::<Header>();
             let new_cap = (payload_bytes / new_tag.element_size()).min(Header::CAP_MASK as usize);
+            let new_layout = Self::layout(new_cap as u32, new_tag).map_err(|_| AllocError)?;
+            if new_layout != layout {
+                // The new cells do not fill the block exactly (16-byte cells in an 8-byte
+                // payload, or one that is not a multiple of 16), so the capacity could not
+                // describe it: allocate a block for as many cells instead.
+                // As many as the old payload holds (at least one), not the old cell count:
+                // 16-byte cells in place of 1-byte ones would make the block 16 times larger.
+                *self = Self::with_capacity_and_tag(new_cap.max(1), new_tag)?;
+                return Ok(());
+            }
             unsafe {
                 self.header_mut().set_cap(new_cap as u32);
                 self.header_mut().set_tag(new_tag);
@@ -830,18 +941,33 @@ impl IArray {
         }
 
         let mut new_array = Self::with_capacity_and_tag(current_len as usize, new_tag)?;
-        unsafe {
+        // SAFETY: `new_array` has room for `current_len` cells of `new_tag`, `self` holds
+        // `current_len` cells of its own tag, and promote_with only produces widening pairs.
+        let is_converted = unsafe {
             let src_hd = self.header();
             let src_tag = src_hd.type_tag();
 
             if new_tag == ArrayTag::Heterogeneous {
                 let mut dst_hd = new_array.header_mut();
-                for item in self.iter() {
-                    dst_hd.push(item.into_owned());
+                if let ArraySliceRef::Dec128(cells) = self.as_slice() {
+                    // Stored scalars are classified: a cell holding 0.1 becomes the f64 0.1.
+                    for &cell in cells {
+                        dst_hd.push(cell.into_inumber().into());
+                    }
+                } else {
+                    for item in self.iter() {
+                        dst_hd.push(item.into_owned());
+                    }
                 }
+                true
             } else {
-                self.convert_primitive_array(&mut new_array, src_tag, new_tag, current_len);
+                self.convert_primitive_array(&mut new_array, src_tag, new_tag, current_len)
             }
+        };
+        if !is_converted {
+            // A NaN or infinite float cell has no decimal value: the array goes heterogeneous
+            // instead, where that cell is null, as iter() reads it.
+            return self.promote_to_type(ArrayTag::Heterogeneous);
         }
 
         *self = new_array;
@@ -853,13 +979,16 @@ impl IArray {
     ///     and dst_tag must be a valid primitive type (not Heterogeneous).
     ///     The destination type must be able to represent all values of the source type.
     ///     The destination array must have enough capacity to hold `len` elements.
+    ///
+    /// Returns false, with `dst` left empty, when a float cell converted to Dec128 is NaN or
+    /// infinite: no decimal holds it.
     unsafe fn convert_primitive_array(
         &self,
         dst: &mut IArray,
         src_tag: ArrayTag,
         dst_tag: ArrayTag,
         len: u32,
-    ) {
+    ) -> bool {
         use ArrayTag::*;
 
         macro_rules! convert_array {
@@ -870,6 +999,24 @@ impl IArray {
                     dst_ptr.add(i).write(val.into());
                 }
                 dst.header_mut().set_len(len);
+                true
+            }};
+        }
+
+        // A float cell becomes the decimal of its widened f64's shortest text: the number
+        // every reader of the cell already sees, and the text today's promotion to F64 prints.
+        macro_rules! convert_to_dec128 {
+            ($src_type:ty) => {{
+                let src_slice = self.header().as_slice_unchecked::<$src_type>();
+                let dst_ptr = dst.header_mut().raw_array_ptr_mut().cast::<Decimal>();
+                for (i, &val) in src_slice.iter().enumerate() {
+                    let Some(cell) = Decimal::of(NumberRepr::Float(f64::from(val))) else {
+                        return false;
+                    };
+                    dst_ptr.add(i).write(cell);
+                }
+                dst.header_mut().set_len(len);
+                true
             }};
         }
 
@@ -901,9 +1048,18 @@ impl IArray {
             (BF16, F64) => convert_array!(bf16, f64),
             (F32, F64) => convert_array!(f32, f64),
 
+            (F16, Dec128) => convert_to_dec128!(f16),
+            (BF16, Dec128) => convert_to_dec128!(bf16),
+            (F32, Dec128) => convert_to_dec128!(f32),
+            (F64, Dec128) => convert_to_dec128!(f64),
+
             // Safety: We have already validated that the destination type
             // can represent all values of the source type
-            _ => std::hint::unreachable_unchecked(),
+            (
+                Heterogeneous | I8 | U8 | I16 | U16 | F16 | BF16 | I32 | U32 | F32 | I64 | U64
+                | F64 | Dec128,
+                _,
+            ) => unreachable!("no widening conversion from {src_tag:?} to {dst_tag:?}"),
         }
     }
 
@@ -926,11 +1082,19 @@ impl IArray {
     }
 
     /// Borrows a slice of the array contents if it is of the specified type.
+    ///
+    /// `T` must be the cell type of a tag ([`TypedElement`]); any other type does not compile:
+    ///
+    /// ```compile_fail
+    /// let array = ijson::IArray::new();
+    /// let cells = array.as_slice_of::<[u8; 8]>();
+    /// ```
     #[must_use]
-    pub fn as_slice_of<T>(&self) -> Option<&[T]> {
-        if self.header().type_tag() != ArrayTag::from_type::<T>() {
+    pub fn as_slice_of<T: TypedElement>(&self) -> Option<&[T]> {
+        if self.header().type_tag() != T::TAG {
             return None;
         }
+        // SAFETY: the tag says the cells are `T`s, and `len` of them are initialized.
         Some(unsafe { self.header().as_slice_unchecked::<T>() })
     }
 
@@ -951,10 +1115,14 @@ impl IArray {
     }
 
     /// Borrows a mutable slice of the array contents if it is of the specified type.
-    pub fn as_mut_slice_of<T>(&mut self) -> Option<&mut [T]> {
-        if self.header().type_tag() != ArrayTag::from_type::<T>() {
+    ///
+    /// `T` must be the cell type of a tag ([`TypedElement`]), as for [`IArray::as_slice_of`].
+    pub fn as_mut_slice_of<T: TypedElement>(&mut self) -> Option<&mut [T]> {
+        if self.header().type_tag() != T::TAG {
             return None;
         }
+        // SAFETY: the tag says the cells are `T`s, and `len` of them are initialized; a static
+        // array is empty, so its slice has no element to write.
         Some(unsafe { self.header_mut().as_mut_slice_unchecked::<T>() })
     }
 
@@ -1051,6 +1219,7 @@ impl IArray {
                     I64(slice) => slice[index..].rotate_right(1),
                     U64(slice) => slice[index..].rotate_right(1),
                     F64(slice) => slice[index..].rotate_right(1),
+                    Dec128(slice) => slice[index..].rotate_right(1),
                 };
             }
         }
@@ -1085,6 +1254,7 @@ impl IArray {
                     I64(slice) => slice[index..].rotate_left(1),
                     U64(slice) => slice[index..].rotate_left(1),
                     F64(slice) => slice[index..].rotate_left(1),
+                    Dec128(slice) => slice[index..].rotate_left(1),
                 };
                 hd.pop()
             }
@@ -1122,6 +1292,7 @@ impl IArray {
                     I64(slice) => slice.swap(index, last_index),
                     U64(slice) => slice.swap(index, last_index),
                     F64(slice) => slice.swap(index, last_index),
+                    Dec128(slice) => slice.swap(index, last_index),
                 };
                 hd.pop()
             }
@@ -1132,7 +1303,7 @@ impl IArray {
 
     /// Pushes a new item onto the back of the array with a specific floating-point type, potentially losing precision.
     /// If the item is not a number, it is pushed as is.
-    pub(crate) fn push_with_fp_type(
+    pub fn push_with_fp_type(
         &mut self,
         item: impl Into<IValue>,
         fp_type: FloatType,
@@ -1148,6 +1319,7 @@ impl IArray {
             FloatType::BF16 => item.to_bf16_lossy().map_or(false, |v| v.is_finite()),
             FloatType::F32 => item.to_f32_lossy().map_or(false, |v| v.is_finite()),
             FloatType::F64 => item.to_f64_lossy().map_or(false, |v| v.is_finite()),
+            FloatType::Dec128 => dec128_cell(&item).is_some(),
         };
 
         if !can_fit() {
@@ -1227,6 +1399,8 @@ impl IArray {
             BF16 => num.has_decimal_point() && num.to_bf16().is_some(),
             F32 => num.has_decimal_point() && num.to_f32().is_some(),
             F64 => num.has_decimal_point() && num.to_f64().is_some(),
+            // Every f64 and every decimal; an int makes the array heterogeneous.
+            Dec128 => num.has_decimal_point(),
             Heterogeneous => true,
         })
     }
@@ -1258,6 +1432,7 @@ impl IArray {
             I64(slice) => slice.reverse(),
             U64(slice) => slice.reverse(),
             F64(slice) => slice.reverse(),
+            Dec128(slice) => slice.reverse(),
         }
     }
 
@@ -1416,6 +1591,10 @@ impl Hash for IArray {
             F64(slice) => slice.iter().for_each(|f| {
                 f.to_bits().hash(state);
             }),
+            // Numeric, as Eq is: 0 and -0 hash alike.
+            Dec128(slice) => slice.iter().for_each(|d| {
+                d.hash(state);
+            }),
         }
     }
 }
@@ -1448,7 +1627,13 @@ impl PartialEq for IArray {
                 (I64(a), I64(b)) => a == b,
                 (U64(a), U64(b)) => a == b,
                 (F64(a), F64(b)) => a == b,
-                _ => false, // Different types should never reach here due to the type_tag check above
+                (Dec128(a), Dec128(b)) => a == b,
+                // Different types should never reach here due to the type_tag check above
+                (
+                    Heterogeneous(_) | I8(_) | U8(_) | I16(_) | U16(_) | F16(_) | BF16(_) | I32(_)
+                    | U32(_) | F32(_) | I64(_) | U64(_) | F64(_) | Dec128(_),
+                    _,
+                ) => false,
             }
         }
     }
@@ -1549,15 +1734,9 @@ macro_rules! extend_impl_int {
 
                 macro_rules! write_promoted_int {
                     ($target_ty:ty) => {
-                        unsafe {
-                            let mut index = self.header().len();
-                            let array_ptr = self.header_mut().raw_array_ptr_mut().cast::<$target_ty>();
-                            for v in iter {
-                                array_ptr.add(index as usize).write(v as $target_ty);
-                                index += 1;
-                            }
-                            self.header_mut().set_len(index);
-                        }
+                        // SAFETY: the array was allocated or promoted above, so it is not
+                        // static, and its tag stores $target_ty cells.
+                        unsafe { self.extend_cells(iter.map(|v| v as $target_ty))? }
                     }
                 }
                 use ArrayTag::*;
@@ -1576,7 +1755,9 @@ macro_rules! extend_impl_int {
                         }
                     }
                     // Safety: $ty is an integer type, which can never promote to a float type
-                    _ => unsafe { std::hint::unreachable_unchecked(); },
+                    F16 | BF16 | F32 | F64 | Dec128 => {
+                        unreachable!("an integer TryExtend never gives the array a float tag")
+                    }
                 };
                 Ok(())
             }
@@ -1589,7 +1770,7 @@ macro_rules! extend_impl_float {
         $(impl TryExtend<$ty> for IArray {
             fn try_extend(&mut self, iter: impl IntoIterator<Item = $ty>) -> Result<(), IJsonError> {
                 let expected_tag = ArrayTag::from_type::<$ty>();
-                let iter = iter.into_iter();
+                let mut iter = iter.into_iter();
                 let size_hint = iter.size_hint().0;
 
                 if self.is_static() {
@@ -1602,15 +1783,9 @@ macro_rules! extend_impl_float {
 
                 macro_rules! write_promoted_float {
                     ($target_ty:ty) => {
-                        unsafe {
-                            let mut index = self.header().len();
-                            let array_ptr = self.header_mut().raw_array_ptr_mut().cast::<$target_ty>();
-                            for v in iter {
-                                array_ptr.add(index as usize).write(paste::paste!([<convert_ $target_ty>])(v));
-                                index += 1;
-                            }
-                            self.header_mut().set_len(index);
-                        }
+                        // SAFETY: the array was allocated or promoted above, so it is not
+                        // static, and its tag stores $target_ty cells.
+                        unsafe { self.extend_cells(iter.map(paste::paste!([<convert_ $target_ty>])))? }
                     }
                 }
                 use ArrayTag::*;
@@ -1619,18 +1794,105 @@ macro_rules! extend_impl_float {
                     BF16 => write_promoted_float!(bf16),
                     F32 => write_promoted_float!(f32),
                     F64 => write_promoted_float!(f64),
+                    Dec128 => {
+                        // Each value is stored as the decimal of its widened f64, as a cell is
+                        // on a promotion. NaN and infinities have none: the first one makes the
+                        // array heterogeneous (where it is null), and the rest are pushed.
+                        let mut rejected = None;
+                        let cells = iter.by_ref().map_while(|v| {
+                            let cell = Decimal::of(NumberRepr::Float(convert_f64(v)));
+                            if cell.is_none() {
+                                rejected = Some(v);
+                            }
+                            cell
+                        });
+                        // SAFETY: the array is not static, and its tag stores Decimal cells.
+                        unsafe { self.extend_cells(cells)? };
+                        if let Some(v) = rejected {
+                            self.promote_to_type(Heterogeneous)?;
+                            self.push(v)?;
+                            for item in iter {
+                                self.push(item)?;
+                            }
+                        }
+                    }
                     Heterogeneous => {
                         for item in iter {
                             self.push(item)?;
                         }
                     }
                     // Safety: $ty is a float type, which can never promote to an integer type
-                    _ => unsafe { std::hint::unreachable_unchecked(); },
+                    I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64 => {
+                        unreachable!("a float TryExtend never gives the array an integer tag")
+                    }
                 }
                 Ok(())
             }
         })*
     }
+}
+
+impl IArray {
+    /// Appends `cells` to the end of the array. Whenever the block is full it reserves again, so
+    /// an iterator whose `size_hint` reports fewer items than it yields is still written inside
+    /// the allocation.
+    ///
+    /// # Safety
+    ///
+    /// The array must not be static, and its tag must store `T` cells.
+    unsafe fn extend_cells<T>(&mut self, cells: impl Iterator<Item = T>) -> Result<(), IJsonError> {
+        let mut cells = cells;
+        let mut len = self.len();
+        loop {
+            // Fill the free cells with no per-item capacity check, so the copy loop stays as
+            // tight as a plain indexed write.
+            let room = self.capacity() - len;
+            let cells_ptr = self.header_mut().raw_array_ptr_mut().cast::<T>();
+            let mut written = 0u32;
+            for cell in cells.by_ref().take(room as usize) {
+                cells_ptr.add((len + written) as usize).write(cell);
+                written += 1;
+            }
+            len += written;
+            if written < room {
+                break;
+            }
+            let Some(cell) = cells.next() else {
+                break;
+            };
+            // Record the cells written so far: reserve copies them, and on an error the
+            // array keeps them.
+            self.header_mut().set_len(len);
+            self.reserve(1)?;
+            self.header_mut()
+                .raw_array_ptr_mut()
+                .cast::<T>()
+                .add(len as usize)
+                .write(cell);
+            len += 1;
+        }
+        self.header_mut().set_len(len);
+        Ok(())
+    }
+
+    /// A Dec128 array of `cells`, copied without boxing each one in an `INumber`.
+    pub(crate) fn from_decimals(cells: Vec<Decimal>) -> Result<Self, IJsonError> {
+        if cells.is_empty() {
+            return Ok(Self::new());
+        }
+        let mut array = Self::with_capacity_and_tag(cells.len(), ArrayTag::Dec128)?;
+        // SAFETY: a non-zero capacity allocates, so the array is not static, and its Dec128 tag
+        // stores Decimal cells.
+        unsafe { array.extend_cells(cells.into_iter())? };
+        Ok(array)
+    }
+}
+
+/// The Dec128 cell of a number: an int exactly, an f64 through its shortest text, a decimal as
+/// is. `None` for a non-number.
+fn dec128_cell(item: &IValue) -> Option<Decimal> {
+    item.as_number()
+        .and_then(|number| Decimal::of(number.repr()))
 }
 
 fn convert_f64<T: Into<f64>>(value: T) -> f64 {
@@ -1771,6 +2033,8 @@ pub enum ArrayIterItemMut<'a> {
     U64(&'a mut u64),
     /// Mutable reference to an f64 value
     F64(&'a mut f64),
+    /// Mutable reference to a decimal128 value
+    Dec128(&'a mut Decimal),
 }
 
 impl<'a> ArrayIterItemMut<'a> {
@@ -1791,6 +2055,8 @@ impl<'a> ArrayIterItemMut<'a> {
             ArrayIterItemMut::I64(val) => IValue::from(**val),
             ArrayIterItemMut::U64(val) => IValue::from(**val),
             ArrayIterItemMut::F64(val) => IValue::from(**val),
+            // Classified like a scalar: an f64 cell reads back as the f64.
+            ArrayIterItemMut::Dec128(val) => val.into_inumber().into(),
         }
     }
 
@@ -1824,7 +2090,8 @@ impl<'a> ArrayIterItemMut<'a> {
         macro_rules! set_float {
             ($val:expr, $ty:ty) => {{
                 match paste::paste!(value.[<to_ $ty _lossy>]()) {
-                    Some(v) => {
+                    // A value beyond the type rounds to infinity: refused, as a push refuses it.
+                    Some(v) if v.is_finite() => {
                         **$val = v;
                         true
                     }
@@ -1850,6 +2117,13 @@ impl<'a> ArrayIterItemMut<'a> {
             ArrayIterItemMut::BF16(val) => set_float!(val, bf16),
             ArrayIterItemMut::F32(val) => set_float!(val, f32),
             ArrayIterItemMut::F64(val) => set_float!(val, f64),
+            ArrayIterItemMut::Dec128(val) => match dec128_cell(value) {
+                Some(cell) => {
+                    **val = cell;
+                    true
+                }
+                None => false,
+            },
         }
     }
 }
@@ -1930,6 +2204,8 @@ pub enum ArrayIter<'a> {
     U64(std::slice::Iter<'a, u64>),
     /// Iterator over f64 array
     F64(std::slice::Iter<'a, f64>),
+    /// Iterator over decimal128 array
+    Dec128(std::slice::Iter<'a, Decimal>),
 }
 
 /// Mutable iterator over array elements
@@ -1961,6 +2237,8 @@ pub enum ArrayIterMut<'a> {
     U64(std::slice::IterMut<'a, u64>),
     /// Mutable iterator over f64 array
     F64(std::slice::IterMut<'a, f64>),
+    /// Mutable iterator over decimal128 array
+    Dec128(std::slice::IterMut<'a, Decimal>),
 }
 
 impl<'a> Iterator for ArrayIter<'a> {
@@ -1984,6 +2262,10 @@ impl<'a> Iterator for ArrayIter<'a> {
             I64(iter) => iter.next().map(|&v| ArrayIterItem::Owned(IValue::from(v))),
             U64(iter) => iter.next().map(|&v| ArrayIterItem::Owned(IValue::from(v))),
             F64(iter) => iter.next().map(|&v| ArrayIterItem::Owned(IValue::from(v))),
+            // Classified like a scalar: an f64 cell reads back as the f64.
+            Dec128(iter) => iter
+                .next()
+                .map(|&v| ArrayIterItem::Owned(v.into_inumber().into())),
         }
     }
 }
@@ -2007,6 +2289,7 @@ impl<'a> Iterator for ArrayIterMut<'a> {
             I64(iter) => iter.next().map(ArrayIterItemMut::I64),
             U64(iter) => iter.next().map(ArrayIterItemMut::U64),
             F64(iter) => iter.next().map(ArrayIterItemMut::F64),
+            Dec128(iter) => iter.next().map(ArrayIterItemMut::Dec128),
         }
     }
 }
@@ -2028,6 +2311,7 @@ impl<'a> ExactSizeIterator for ArrayIter<'a> {
             I64(iter) => iter.len(),
             U64(iter) => iter.len(),
             F64(iter) => iter.len(),
+            Dec128(iter) => iter.len(),
         }
     }
 }
@@ -2049,6 +2333,7 @@ impl<'a> ExactSizeIterator for ArrayIterMut<'a> {
             I64(iter) => iter.len(),
             U64(iter) => iter.len(),
             F64(iter) => iter.len(),
+            Dec128(iter) => iter.len(),
         }
     }
 }
@@ -2078,6 +2363,7 @@ impl IArray {
             I64(slice) => ArrayIter::I64(slice.iter()),
             U64(slice) => ArrayIter::U64(slice.iter()),
             F64(slice) => ArrayIter::F64(slice.iter()),
+            Dec128(slice) => ArrayIter::Dec128(slice.iter()),
         }
     }
 
@@ -2128,6 +2414,7 @@ impl IArray {
             I64(slice) => ArrayIterMut::I64(slice.iter_mut()),
             U64(slice) => ArrayIterMut::U64(slice.iter_mut()),
             F64(slice) => ArrayIterMut::F64(slice.iter_mut()),
+            Dec128(slice) => ArrayIterMut::Dec128(slice.iter_mut()),
         }
     }
 }
@@ -2146,6 +2433,9 @@ impl Default for IArray {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod decimal_tests;
 
 #[cfg(test)]
 mod tests {
