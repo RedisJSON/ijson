@@ -85,10 +85,11 @@ accessing it using one of these methods:
 ### INumber
 
 The `INumber` type represents a JSON number. It is decoupled from any specific
-representation, and internally uses several. There is no way to determine the
-internal representation: instead the caller is expected to convert the number
-using one of the fallible `to_xxx` functions and handle the cases where the
-number does not convert to the desired type.
+representation, and internally uses several. `INumber::repr()` tells which one
+a number holds: an `i64`, a `u64` above `i64::MAX`, an `f64` or a `Decimal`.
+To use a number as a given type, the caller converts it using one of the
+fallible `to_xxx` functions and handles the cases where the number does not
+convert to the desired type.
 
 Special floating point values (eg. NaN, Infinity, etc.) cannot be stored within
 an `INumber`.
@@ -98,10 +99,9 @@ they will compare equal) it does allow you to distinguish them using the
 method `INumber::has_decimal_point()`. That said, calling `to_i32` on
 `2.0` will succeed with the value `2`.
 
-Currently `INumber` can store any number representable with an `f64`, `i64` or
-`u64`. It is expected that in the future it will be further expanded to store
-integers and possibly decimals to arbitrary precision, but that is not currently
-the case.
+`INumber` can store any number representable with an `f64`, `i64` or `u64`, and
+any other JSON number as an IEEE 754 decimal128 (`Decimal`): 34 significant
+digits, rounded half-even, with exponents from -6176 to 6111.
 
 Any number representable with an `i8` or a `u8` can be stored in an `INumber`
 without a heap allocation (so JSON byte arrays are relatively efficient).

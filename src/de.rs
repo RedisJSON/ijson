@@ -9,7 +9,10 @@ use serde::de::{
 use serde::{forward_to_deserialize_any, Deserialize, Deserializer};
 use serde_json::error::Error;
 
-use crate::{DestructuredRef, FloatType, IArray, INumber, IObject, IString, IValue};
+use crate::{DestructuredRef, FloatType, IArray, INumber, IObject, IString, IValue, NumberRepr};
+
+/// How an error names a decimal: "invalid type: decimal number, expected ...".
+const DECIMAL_NUMBER: &str = "decimal number";
 
 #[derive(Debug, Clone, Copy)]
 /// Configuration for floating point homogeneous arrays.
@@ -664,12 +667,15 @@ impl<'de> Deserializer<'de> for &'de INumber {
     where
         V: Visitor<'de>,
     {
-        if self.has_decimal_point() {
-            visitor.visit_f64(self.to_f64().unwrap())
-        } else if let Some(v) = self.to_i64() {
-            visitor.visit_i64(v)
-        } else {
-            visitor.visit_u64(self.to_u64().unwrap())
+        match self.repr() {
+            NumberRepr::Int(v) => visitor.visit_i64(v),
+            NumberRepr::UInt(v) => visitor.visit_u64(v),
+            NumberRepr::Float(v) => visitor.visit_f64(v),
+            // No serde type holds a decimal exactly.
+            NumberRepr::Decimal(_) => Err(SError::invalid_type(
+                Unexpected::Other(DECIMAL_NUMBER),
+                &visitor,
+            )),
         }
     }
 
@@ -896,12 +902,11 @@ impl<'de> MaybeUnexpected<'de> for DestructuredRef<'de> {
 
 impl<'de> MaybeUnexpected<'de> for &'de INumber {
     fn unexpected(self) -> Unexpected<'de> {
-        if self.has_decimal_point() {
-            Unexpected::Float(self.to_f64().unwrap())
-        } else if let Some(v) = self.to_i64() {
-            Unexpected::Signed(v)
-        } else {
-            Unexpected::Unsigned(self.to_u64().unwrap())
+        match self.repr() {
+            NumberRepr::Int(v) => Unexpected::Signed(v),
+            NumberRepr::UInt(v) => Unexpected::Unsigned(v),
+            NumberRepr::Float(v) => Unexpected::Float(v),
+            NumberRepr::Decimal(_) => Unexpected::Other(DECIMAL_NUMBER),
         }
     }
 }
@@ -1183,6 +1188,10 @@ impl<'de> MapAccess<'de> for ObjectAccess<'de> {
 /// # Errors
 ///
 /// Will return `Error` if `value` fails to deserialize.
+///
+/// A decimal number, or a value holding one, is an "invalid type: decimal number" error for
+/// every `T`, [`IValue`] and [`INumber`] included: no serde type holds a decimal exactly, so
+/// none is handed one. [`IValue::clone`] copies a value with its decimals.
 pub fn from_value<'de, T>(value: &'de IValue) -> Result<T, Error>
 where
     T: Deserialize<'de>,
@@ -1387,6 +1396,48 @@ mod tests {
                 fp_type.into(),
                 "roundtrip should preserve {fp_type}"
             );
+        }
+    }
+
+    fn assert_decimal_type_error<T: std::fmt::Debug>(result: Result<T, Error>, what: &str) {
+        let error = result.expect_err(what).to_string();
+        assert!(
+            error.contains("invalid type: decimal number"),
+            "{what}: {error}"
+        );
+    }
+
+    #[test]
+    fn from_value_of_a_decimal_or_a_container_holding_one_is_an_invalid_type_error() {
+        let scalar = crate::test_support::decimal_value("0.10000000000000001");
+        assert_decimal_type_error(from_value::<f64>(&scalar), "f64");
+        assert_decimal_type_error(from_value::<f32>(&scalar), "f32");
+        assert_decimal_type_error(from_value::<i64>(&scalar), "i64");
+        assert_decimal_type_error(from_value::<u64>(&scalar), "u64");
+        assert_decimal_type_error(
+            from_value::<serde_json::Value>(&scalar),
+            "serde_json::Value",
+        );
+        assert_decimal_type_error(from_value::<String>(&scalar), "String");
+        assert_decimal_type_error(from_value::<IValue>(&scalar), "IValue");
+        assert_decimal_type_error(from_value::<INumber>(&scalar), "INumber");
+
+        let documents = crate::test_support::documents_with_decimals();
+        let [_, (heterogeneous, _), (nested, _)] = &documents[..] else {
+            panic!("a scalar, a heterogeneous array and a nested object");
+        };
+        assert_decimal_type_error(from_value::<Vec<serde_json::Value>>(heterogeneous), "array");
+        assert_decimal_type_error(from_value::<serde_json::Value>(nested), "nested object");
+        type Map = std::collections::BTreeMap<String, serde_json::Value>;
+        assert_decimal_type_error(from_value::<Map>(nested), "nested object into a map");
+    }
+
+    #[test]
+    fn ignored_any_skips_decimal_scalars() {
+        for (document, what) in crate::test_support::documents_with_decimals() {
+            let skipped = from_value::<serde::de::IgnoredAny>(&document);
+
+            assert!(skipped.is_ok(), "{what}: {skipped:?}");
         }
     }
 }

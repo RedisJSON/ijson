@@ -24,7 +24,7 @@ use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
 
 use crate::array::ArraySliceRef;
 use crate::ser::find_shortest_roundtrip_f64;
-use crate::{DestructuredRef, IArray, INumber, IObject, IValue};
+use crate::{Decimal, DestructuredRef, IArray, INumber, IObject, IValue, NumberRepr};
 
 /// Writes `value` as JSON text to `writer`, with the tokens laid out by
 /// `formatter`.
@@ -125,12 +125,14 @@ where
     W: ?Sized + io::Write,
     F: ?Sized + Formatter,
 {
-    if n.has_decimal_point() {
-        write_f64(w, f, n.to_f64().unwrap())
-    } else if let Some(v) = n.to_i64() {
-        f.write_i64(w, v)
-    } else {
-        f.write_u64(w, n.to_u64().unwrap())
+    match n.repr() {
+        NumberRepr::Int(v) => f.write_i64(w, v),
+        NumberRepr::UInt(v) => f.write_u64(w, v),
+        NumberRepr::Float(v) => write_f64(w, f, v),
+        // serde_json's RawValue: `Serialize for INumber` emits a decimal's text as one.
+        NumberRepr::Decimal(d) => {
+            f.write_raw_fragment(w, d.to_json_text(&mut [0; Decimal::JSON_TEXT_CAPACITY]))
+        }
     }
 }
 
@@ -422,6 +424,8 @@ fn find_escape(bytes: &[u8], from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{dec, decimal_value, documents_with_decimals, exponent_text, MAX};
+    use serde_json::ser::CompactFormatter;
 
     #[test]
     fn escape_mask_matches_bytewise_test() {
@@ -538,6 +542,86 @@ mod tests {
                     check(&v);
                 }
             }
+        }
+    }
+
+    /// Marks each number call, so two writers agree only if they call the same Formatter method.
+    struct Tagging;
+
+    impl serde_json::ser::Formatter for Tagging {
+        fn write_i64<W: ?Sized + io::Write>(&mut self, w: &mut W, v: i64) -> io::Result<()> {
+            w.write_all(format!("i{v}").as_bytes())
+        }
+        fn write_u64<W: ?Sized + io::Write>(&mut self, w: &mut W, v: u64) -> io::Result<()> {
+            w.write_all(format!("u{v}").as_bytes())
+        }
+        fn write_f64<W: ?Sized + io::Write>(&mut self, w: &mut W, v: f64) -> io::Result<()> {
+            w.write_all(format!("f{:x}", v.to_bits()).as_bytes())
+        }
+        fn write_raw_fragment<W: ?Sized + io::Write>(
+            &mut self,
+            w: &mut W,
+            v: &str,
+        ) -> io::Result<()> {
+            w.write_all(format!("r{v}").as_bytes())
+        }
+    }
+
+    #[test]
+    fn every_writer_path_and_serialize_print_a_decimal_as_its_display_text() {
+        #[rustfmt::skip]
+        let texts = [
+            "0.10000000000000001", "-0.10000000000000001", "1e400", "1e-400", "10000000000000001",
+            "18446744073709551616", "123456789012345678901234567.1", MAX, "1.00000095367431640625",
+        ];
+        for text in texts {
+            let value = decimal_value(text);
+            let want = dec(text).to_string();
+            let mut writer_out = Vec::new();
+            to_writer(&mut writer_out, &value).expect("in memory");
+            let mut compact = Vec::new();
+            write_json(&mut compact, &mut CompactFormatter, &value).expect("in memory");
+
+            assert_eq!(to_string(&value).expect("in memory"), want, "to_string");
+            assert_eq!(
+                to_vec(&value).expect("in memory"),
+                want.as_bytes(),
+                "to_vec"
+            );
+            assert_eq!(writer_out, want.as_bytes(), "to_writer");
+            assert_eq!(compact, want.as_bytes(), "write_json");
+            assert_eq!(
+                serde_json::to_string(&value).expect("serializes"),
+                want,
+                "Serialize"
+            );
+            check(&value);
+        }
+        // 17 digits at adjusted exponent 16 print in scientific form, spelled as serde_json
+        // spells the f64 1e16.
+        let text = to_string(&decimal_value("10000000000000001")).expect("in memory");
+        assert_eq!(text, exponent_text("1.0000000000000001e+16"));
+    }
+
+    #[test]
+    fn documents_with_decimals_print_like_serialize_through_the_same_formatter_calls() {
+        for (value, template) in documents_with_decimals() {
+            let mut native = Vec::new();
+            write_json(&mut native, &mut Tagging, &value).expect("in memory");
+            let mut serialized = Vec::new();
+            let mut serializer = serde_json::Serializer::with_formatter(&mut serialized, Tagging);
+            serde::Serialize::serialize(&value, &mut serializer).expect("serializes");
+
+            assert_eq!(
+                to_string(&value).expect("in memory"),
+                exponent_text(template)
+            );
+            check(&value);
+            assert_eq!(
+                String::from_utf8_lossy(&native),
+                String::from_utf8_lossy(&serialized),
+                "the native writer calls the formatter as serde_json does"
+            );
         }
     }
 }
