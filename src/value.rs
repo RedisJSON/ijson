@@ -8,7 +8,7 @@ use std::mem;
 use std::ops::{Deref, Index, IndexMut};
 use std::ptr::NonNull;
 
-use crate::{Defrag, DefragAllocator, IArray, INumber, IObject, IString};
+use crate::{Decimal, Defrag, DefragAllocator, IArray, INumber, IObject, IString};
 
 /// Stores an arbitrary JSON value.
 ///
@@ -171,7 +171,7 @@ pub(crate) enum TypeTag {
     ArrayOrFalse = 2,
     ObjectOrTrue = 3,
     I64 = 4,
-    U64 = 5,
+    U64OrDec128 = 5,
     InlineInt = 6,
     InlineString = 7,
 }
@@ -290,7 +290,7 @@ impl IValue {
         use TypeTag::*;
         match (self.type_tag(), self.is_ptr()) {
             // Numbers
-            (InlineInt, _) | (I64, _) | (U64, _) | (F64, _) => ValueType::Number,
+            (InlineInt, _) | (I64, _) | (U64OrDec128, _) | (F64, _) => ValueType::Number,
 
             // Pointers
             (StringOrNull, true) => ValueType::String,
@@ -472,7 +472,7 @@ impl IValue {
     pub fn is_number(&self) -> bool {
         use TypeTag::*;
         match self.type_tag() {
-            InlineInt | I64 | U64 | F64 => true,
+            InlineInt | I64 | U64OrDec128 | F64 => true,
             _ => false,
         }
     }
@@ -1035,7 +1035,7 @@ impl From<bool> for IValue {
 }
 
 typed_conversions! {
-    INumber: i8, u8, i16, u16, i32, u32, i64, u64, isize, usize;
+    INumber: i8, u8, i16, u16, i32, u32, i64, u64, isize, usize, Decimal;
     IString: String, &String, &mut String, &str, &mut str;
 }
 typed_conversions_fallible! {
@@ -1189,8 +1189,11 @@ mod tests {
                     x.mem_allocated(),
                     if v <= i64::MAX as u64 && (INLINE_LOWER..=INLINE_UPPER).contains(&(v as i64)) {
                         0.0
-                    } else {
+                    } else if v <= i64::MAX as u64 {
                         mem::size_of::<u64>() as f64
+                    } else {
+                        // Above i64::MAX a u64 is stored in the 16-byte cell it shares with decimals.
+                        mem::size_of::<[u64; 2]>() as f64
                     }
                 );
             }

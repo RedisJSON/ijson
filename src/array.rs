@@ -251,8 +251,8 @@ impl ArrayTag {
                     .or_else(|| num.to_i64().map(|_| I64))
                     .or_else(|| num.to_u64().map(|_| U64))
             }
-            // Safety: We know the value is a number, and we've checked all possible number types
-            .unwrap_or_else(|| unsafe { std::hint::unreachable_unchecked() })
+            // A decimal has no exact f64, so it fits no typed tag.
+            .unwrap_or(Heterogeneous)
         } else {
             Heterogeneous
         }

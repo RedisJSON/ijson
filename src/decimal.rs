@@ -1,7 +1,7 @@
 //! Decimal floating point numbers: finite IEEE 754-2008 decimal128 values (34 digits, round
-//! half-even, gradual underflow), for the JSON numbers that no int or f64 holds exactly. The
-//! `dec` crate stores, parses, prints, compares and computes them; this module connects it to JSON
-//! text, ints and f64s.
+//! half-even, gradual underflow), as an [`INumber`] holds them when a JSON number is not an int
+//! and is not the shortest text of an f64. The `dec` crate stores, parses, prints, compares and
+//! computes them; this module connects it to JSON text, ints and f64s.
 
 mod arith;
 
@@ -16,6 +16,8 @@ use dec::{Context, Decimal128, Rounding};
 use serde::de::IgnoredAny;
 use serde_json::ser::{CompactFormatter, Formatter as _};
 
+use crate::number::{INumber, NumberRepr};
+
 pub use arith::{DecimalOp, IntegralMode, NumberOpError};
 
 /// An f64's shortest text has at most this many significant digits.
@@ -26,6 +28,9 @@ const MIN_PLAIN_EXPONENT: i32 = -6;
 
 /// decNumber's arbitrary-precision type, at 36 digits.
 type WideDecimal = dec::Decimal<12>;
+
+/// Holds the exact value of any f64, which has at most 767 significant digits.
+type ExactF64 = dec::Decimal<256>;
 
 /// From this length a literal takes [`parse_long`]. decQuad caps an exponent of five digits or
 /// more, which changes the value only if thousands of digits make up for the exponent.
@@ -39,6 +44,9 @@ const LONG_LITERAL: usize = 3000;
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Decimal(Decimal128);
+
+// Number cells hold a decimal as two u64 words.
+const _: () = assert!(size_of::<Decimal>() == 16 && align_of::<Decimal>() <= 8);
 
 /// The error of parsing a [`Decimal`] from text.
 #[non_exhaustive]
@@ -81,10 +89,61 @@ impl Decimal {
         }
     }
 
+    /// `[-]coefficient * 10^exponent`, rounded as [`Decimal::from_str`] rounds its text.
+    pub(crate) fn from_coefficient(
+        is_negative: bool,
+        coefficient: u128,
+        exponent: i64,
+    ) -> Result<Self, ParseDecimalError> {
+        let sign = if is_negative { "-" } else { "" };
+        Self::from_literal(&format!("{sign}{coefficient}e{exponent}"))
+    }
+
+    /// The (exponent, signed coefficient): the CBOR decimal fraction.
+    pub(crate) fn exponent_and_mantissa(self) -> (i32, i128) {
+        (self.0.exponent(), self.0.coefficient())
+    }
+
     /// The IEEE 754-2008 densely packed decimal (DPD) encoding, as little-endian bytes.
     #[must_use]
     pub fn to_le_bytes(self) -> [u8; 16] {
         self.0.to_le_bytes()
+    }
+
+    /// Rebuilds a decimal from the words [`Decimal::to_words`] gave.
+    pub(crate) fn from_words(words: [u64; 2]) -> Self {
+        let bits = u128::from(words[0]) | (u128::from(words[1]) << 64);
+        Self(Decimal128::from_le_bytes(bits.to_le_bytes()))
+    }
+
+    /// The little-endian words of the encoding.
+    pub(crate) fn to_words(self) -> [u64; 2] {
+        let bits = u128::from_le_bytes(self.0.to_le_bytes());
+        [bits as u64, (bits >> 64) as u64]
+    }
+
+    /// The decimal equal to a number: ints and u64 exactly, an f64 through the shortest text
+    /// serde_json writes for it (the number a user sees, not its binary expansion), a decimal
+    /// unchanged. `None` iff the f64 is not finite.
+    #[must_use]
+    pub fn of(number: NumberRepr) -> Option<Self> {
+        match number {
+            NumberRepr::Int(value) => Some(Self(value.into())),
+            NumberRepr::UInt(value) => Some(Self(value.into())),
+            NumberRepr::Float(value) if value.is_finite() => {
+                Self::from_literal(f64_shortest_text(value, &mut zmij::Buffer::new())).ok()
+            }
+            NumberRepr::Float(_) => None,
+            NumberRepr::Decimal(value) => Some(value),
+        }
+    }
+
+    /// Classifies the value into the number it is stored as: an f64 when `self` is zero or the
+    /// shortest text of an f64 (`0.1`, `15`, `1e23`), a decimal otherwise.
+    #[must_use]
+    pub fn into_inumber(self) -> INumber {
+        self.shortest_f64()
+            .map_or_else(|| INumber::new_decimal(self), INumber::new_f64)
     }
 
     /// The f64 whose shortest text has this value.
@@ -98,9 +157,8 @@ impl Decimal {
             return None;
         }
         let nearest = self.to_f64_lossy();
-        let is_shortest = nearest != 0.0
-            && nearest.is_finite()
-            && Self::from_literal(f64_shortest_text(nearest, &mut zmij::Buffer::new())) == Ok(self);
+        let is_shortest =
+            nearest != 0.0 && Self::of(NumberRepr::Float(nearest)).is_some_and(|of| of == self);
         is_shortest.then_some(nearest)
     }
 
@@ -150,6 +208,35 @@ impl Decimal {
         Self::JSON_TEXT_CAPACITY - rest.len()
     }
 
+    /// Compares `self` with an i64, exactly.
+    pub(crate) fn cmp_i64(self, other: i64) -> Ordering {
+        self.cmp(&Self(other.into()))
+    }
+
+    /// Compares `self` with a u64, exactly.
+    pub(crate) fn cmp_u64(self, other: u64) -> Ordering {
+        self.cmp(&Self(other.into()))
+    }
+
+    /// Compares `self` with a finite f64, exactly.
+    pub(crate) fn cmp_f64(self, other: f64) -> Ordering {
+        // Rounding is monotonic, so a different nearest f64 decides; a tie needs exact values.
+        let nearest = self.to_f64_lossy();
+        nearest
+            .partial_cmp(&other)
+            .filter(|ordering| ordering.is_ne())
+            .unwrap_or_else(|| {
+                // std writes the exact binary value when asked for enough digits.
+                let mut context = Context::<ExactF64>::default();
+                let exact = context
+                    .parse(format!("{other:.766e}"))
+                    .expect("LowerExp writes a number");
+                context
+                    .partial_cmp(&ExactF64::from(self.0), &exact)
+                    .expect("both are finite")
+            })
+    }
+
     /// The value as an i64, if it is an integer in the i64 range.
     #[must_use]
     pub fn exact_i64(self) -> Option<i64> {
@@ -183,7 +270,8 @@ impl FromStr for Decimal {
     type Err = ParseDecimalError;
 
     /// Parses a JSON number (RFC 8259 grammar, no surrounding whitespace), rounded half-even to
-    /// 34 digits with gradual underflow.
+    /// 34 digits with gradual underflow. The result is not classified (see
+    /// [`Decimal::into_inumber`]).
     fn from_str(text: &str) -> Result<Self, ParseDecimalError> {
         let is_number = text.starts_with(|c: char| c == '-' || c.is_ascii_digit())
             && text.ends_with(|c: char| c.is_ascii_digit())
@@ -193,6 +281,27 @@ impl FromStr for Decimal {
         } else {
             Err(ParseDecimalError::Syntax)
         }
+    }
+}
+
+impl FromStr for INumber {
+    type Err = ParseDecimalError;
+
+    /// Parses a JSON number (RFC 8259 grammar, no surrounding whitespace) and classifies it as
+    /// a parse does: an integer-shaped number that fits i64 or u64 is that int; any other
+    /// number is classified by [`Decimal::into_inumber`] (`15.0` is the f64 15).
+    fn from_str(text: &str) -> Result<Self, ParseDecimalError> {
+        let decimal: Decimal = text.parse()?;
+        // `-0` is a float, as a parse reads it: the integer 0 would drop the sign.
+        if text != "-0" {
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(value.into());
+            }
+            if let Ok(value) = text.parse::<u64>() {
+                return Ok(value.into());
+            }
+        }
+        Ok(decimal.into_inumber())
     }
 }
 

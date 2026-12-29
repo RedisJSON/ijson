@@ -47,7 +47,7 @@ mod value;
 pub use array::{FloatType, IArray};
 pub use convert::{TryCollect, TryExtend, TryFromIterator};
 pub use decimal::{Decimal, DecimalOp, IntegralMode, NumberOpError, ParseDecimalError};
-pub use number::INumber;
+pub use number::{INumber, NumberRepr};
 pub use object::IObject;
 use std::alloc::Layout;
 
