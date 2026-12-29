@@ -27,6 +27,8 @@ mod decimal;
 pub mod number;
 pub mod object;
 #[cfg(test)]
+mod roundtrip_tests;
+#[cfg(test)]
 mod test_support;
 
 #[cfg(feature = "thread_safe")]
