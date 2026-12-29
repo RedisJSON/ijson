@@ -23,8 +23,11 @@
 mod macros;
 
 pub mod array;
+mod decimal;
 pub mod number;
 pub mod object;
+#[cfg(test)]
+mod test_support;
 
 #[cfg(feature = "thread_safe")]
 pub mod string;
@@ -43,6 +46,7 @@ mod value;
 
 pub use array::{FloatType, IArray};
 pub use convert::{TryCollect, TryExtend, TryFromIterator};
+pub use decimal::{Decimal, DecimalOp, IntegralMode, NumberOpError, ParseDecimalError};
 pub use number::INumber;
 pub use object::IObject;
 use std::alloc::Layout;
