@@ -48,7 +48,8 @@ const LONG_LITERAL: usize = 3000;
 #[repr(transparent)]
 pub struct Decimal(Decimal128);
 
-// Number cells hold a decimal as two u64 words.
+// Number cells hold a decimal as two u64 words, and Dec128 array cells are 16 bytes from an
+// 8-aligned start.
 const _: () = assert!(size_of::<Decimal>() == 16 && align_of::<Decimal>() <= 8);
 
 /// The error of parsing a [`Decimal`] from text.
@@ -111,6 +112,13 @@ impl Decimal {
     #[must_use]
     pub fn to_le_bytes(self) -> [u8; 16] {
         self.0.to_le_bytes()
+    }
+
+    /// Decodes the bytes [`Decimal::to_le_bytes`] gives. `None` for ±infinity and NaNs.
+    #[must_use]
+    pub(crate) fn from_le_bytes(bytes: [u8; 16]) -> Option<Self> {
+        let value = Decimal128::from_le_bytes(bytes);
+        value.is_finite().then(|| Self(value.canonical()))
     }
 
     /// Rebuilds a decimal from the words [`Decimal::to_words`] gave.

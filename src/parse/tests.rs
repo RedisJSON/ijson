@@ -1,7 +1,7 @@
 use super::*;
 use crate::array::ArrayTag;
 use crate::test_support::{exponent_text, random_decimal, random_finite_f64, PROPERTY_SEED};
-use crate::FloatType;
+use crate::{Decimal, FloatType};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
@@ -154,6 +154,21 @@ fn a_document_without_decimals_parses_as_serde_numbers_do() {
 }
 
 #[test]
+fn a_float_array_with_a_decimal_is_a_dec128_array() {
+    let got = parse("[0.5, 0.10000000000000001, 2.5]");
+
+    assert_eq!(array_tag(&got), ArrayTag::Dec128);
+    let items: Vec<IValue> = got
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(IValue::from)
+        .collect();
+    assert_eq!(repr(&items[1]), "Decimal(0.10000000000000001)");
+    assert_eq!(repr(&items[2]), "Float(2.5)");
+}
+
+#[test]
 fn errors_are_serde_jsons() {
     let texts = [
         "",
@@ -216,6 +231,22 @@ fn an_fpha_float_array_still_rejects_a_literal_beyond_its_type() {
     let got = parse_fpha(text, FloatType::F64).expect_err("out of range");
 
     assert_eq!(got.to_string(), want.to_string());
+}
+
+#[test]
+fn an_fpha_dec128_array_stores_each_literal_exactly() {
+    let got = parse_fpha("[0.1, 41208047024.702700, 2, 1e400]", FloatType::Dec128)
+        .expect("in decimal128 range");
+
+    assert_eq!(array_tag(&got), ArrayTag::Dec128);
+    let cells = got.as_array().expect("an array").as_slice_of::<Decimal>();
+    let want = ["0.1", "41208047024.7027", "2.0", &exponent_text("1e+400")];
+    let got: Vec<String> = cells
+        .expect("decimal cells")
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(got, want);
 }
 
 #[test]
