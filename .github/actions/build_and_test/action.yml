@@ -6,7 +6,7 @@ runs:
   steps:
     - name: Install Toolchain
       shell: bash
-      run: rustup toolchain install 1.92 --profile minimal --component rustfmt
+      run: rustup toolchain install
 
     - name: Cargo Format
       shell: bash
