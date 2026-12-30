@@ -18,10 +18,10 @@ runs:
   using: composite
   steps:
     - name: Install cargo-fuzz
-      uses: actions-rs/cargo@v1
-      with:
-        command: install
-        args: cargo-fuzz --version ${{ inputs.cargo_fuzz_version }}
+      shell: bash
+      env:
+        CARGO_FUZZ_VERSION: ${{ inputs.cargo_fuzz_version }}
+      run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION"
 
     - name: Run Fuzz Tests
       shell: bash

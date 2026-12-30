@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       
       - name: Run Build and Test
         uses: ./.github/actions/build_and_test
@@ -31,7 +31,7 @@ jobs:
     steps:
       # Full history: the gate merges this PR into the base branch's current tip.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
@@ -56,7 +56,7 @@ jobs:
           - fuzz_json_writer
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       
       - name: Run Fuzz Tests
         uses: ./.github/actions/fuzz_tests
