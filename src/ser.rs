@@ -10,8 +10,11 @@ use serde_json::error::Error;
 
 use crate::{
     array::{ArraySliceRef, TryCollect},
-    DestructuredRef, IArray, INumber, IObject, IString, IValue,
+    Decimal, DestructuredRef, IArray, INumber, IObject, IString, IValue, NumberRepr,
 };
+
+/// The struct name serde_json gives a `RawValue`; its one field holds the raw JSON text.
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
 /// Rounds an f64 to the given number of significant decimal digits.
 #[inline]
@@ -78,13 +81,30 @@ impl Serialize for INumber {
     where
         S: Serializer,
     {
-        if self.has_decimal_point() {
-            serializer.serialize_f64(self.to_f64().unwrap())
-        } else if let Some(v) = self.to_i64() {
-            serializer.serialize_i64(v)
-        } else {
-            serializer.serialize_u64(self.to_u64().unwrap())
+        match self.repr() {
+            NumberRepr::Int(v) => serializer.serialize_i64(v),
+            NumberRepr::UInt(v) => serializer.serialize_u64(v),
+            NumberRepr::Float(v) => serializer.serialize_f64(v),
+            NumberRepr::Decimal(d) => d.serialize(serializer),
         }
+    }
+}
+
+impl Serialize for Decimal {
+    /// A serde_json `RawValue`: serde_json writes the exact text as a number. Other serializers
+    /// see the `RawValue` struct: one field, named like the struct, holding the text.
+    ///
+    /// `serde_json::to_value` parses the text into a `serde_json::Number`: without serde_json's
+    /// `arbitrary_precision` it rounds to the nearest f64, and fails outside the f64 range.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        // What `RawValue::serialize` emits, without validating text that is a JSON number.
+        let mut buf = [0; Decimal::JSON_TEXT_CAPACITY];
+        let mut raw = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
+        raw.serialize_field(RAW_VALUE_TOKEN, self.to_json_text(&mut buf))?;
+        raw.end()
     }
 }
 
@@ -138,7 +158,16 @@ impl Serialize for IArray {
                 }
                 s.end()
             }
-            _ => {
+            ArraySliceRef::Heterogeneous(_)
+            | ArraySliceRef::I8(_)
+            | ArraySliceRef::U8(_)
+            | ArraySliceRef::I16(_)
+            | ArraySliceRef::U16(_)
+            | ArraySliceRef::I32(_)
+            | ArraySliceRef::U32(_)
+            | ArraySliceRef::I64(_)
+            | ArraySliceRef::U64(_)
+            | ArraySliceRef::F64(_) => {
                 let mut s = serializer.serialize_seq(Some(self.len() as usize))?;
                 for v in self {
                     s.serialize_element(&v)?;
@@ -173,7 +202,7 @@ impl Serializer for ValueSerializer {
     type SerializeTupleStruct = SerializeArray;
     type SerializeTupleVariant = SerializeArrayVariant;
     type SerializeMap = SerializeObject;
-    type SerializeStruct = SerializeObject;
+    type SerializeStruct = SerializeStructValue;
     type SerializeStructVariant = SerializeObjectVariant;
 
     #[inline]
@@ -354,10 +383,15 @@ impl Serializer for ValueSerializer {
 
     fn serialize_struct(
         self,
-        _name: &'static str,
+        name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStruct, Self::Error> {
-        self.serialize_map(Some(len))
+        if name == RAW_VALUE_TOKEN {
+            Ok(SerializeStructValue::RawValue(None))
+        } else {
+            self.serialize_map(Some(len))
+                .map(SerializeStructValue::Object)
+        }
     }
 
     fn serialize_struct_variant(
@@ -391,6 +425,12 @@ pub struct SerializeObject {
 pub struct SerializeObjectVariant {
     name: IString,
     object: IObject,
+}
+
+/// A struct is an object, except serde_json's `RawValue`, which is JSON text to read back.
+pub enum SerializeStructValue {
+    Object(SerializeObject),
+    RawValue(Option<IValue>),
 }
 
 impl SerializeSeq for SerializeArray {
@@ -697,6 +737,48 @@ impl SerializeStruct for SerializeObject {
     }
 }
 
+impl SerializeStruct for SerializeStructValue {
+    type Ok = IValue;
+    type Error = Error;
+
+    fn serialize_field<T>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error>
+    where
+        T: ?Sized + Serialize,
+    {
+        match self {
+            Self::Object(object) => SerializeStruct::serialize_field(object, key, value),
+            Self::RawValue(slot) => {
+                let serde_json::Value::String(text) =
+                    value.serialize(serde_json::value::Serializer)?
+                else {
+                    return Err(Error::custom("a RawValue field must be its JSON text"));
+                };
+                *slot = Some(raw_text_to_value(&text)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn end(self) -> Result<IValue, Self::Error> {
+        match self {
+            Self::Object(object) => SerializeStruct::end(object),
+            Self::RawValue(value) => {
+                value.ok_or_else(|| Error::custom("a RawValue must have its JSON text"))
+            }
+        }
+    }
+}
+
+/// Reads raw JSON text: a number is classified as its text spells it (an int stays an int,
+/// `15.0` is the f64 15, `0.10000000000000001` a decimal); anything else is a document, which
+/// serde_json reads.
+fn raw_text_to_value(text: &str) -> Result<IValue, Error> {
+    match text.parse::<INumber>() {
+        Ok(number) => Ok(number.into()),
+        Err(_) => serde_json::from_str(text),
+    }
+}
+
 impl SerializeStructVariant for SerializeObjectVariant {
     type Ok = IValue;
     type Error = Error;
@@ -733,200 +815,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::array::{ArraySliceRef, FloatType};
-    use crate::{FPHAConfig, IArray, IValue, IValueDeserSeed};
-
-    #[test]
-    fn test_f32_array_serialization_preserves_short_representation() {
-        let mut arr = IArray::new();
-        arr.push_with_fp_type(IValue::from(0.3), FloatType::F32)
-            .unwrap();
-        assert!(matches!(arr.as_slice(), ArraySliceRef::F32(_)));
-
-        let json = serde_json::to_string(&arr).unwrap();
-        assert_eq!(
-            json, "[0.3]",
-            "F32 array should serialize 0.3 as '0.3', not with extra f64 precision digits"
-        );
-    }
-
-    #[test]
-    fn test_f64_array_serialization_preserves_short_representation() {
-        let mut arr = IArray::new();
-        arr.push_with_fp_type(IValue::from(0.3), FloatType::F64)
-            .unwrap();
-        assert!(matches!(arr.as_slice(), ArraySliceRef::F64(_)));
-
-        let json = serde_json::to_string(&arr).unwrap();
-        assert_eq!(json, "[0.3]");
-    }
-
-    #[test]
-    fn test_f16_array_serialization_preserves_short_representation() {
-        let mut arr = IArray::new();
-        arr.push_with_fp_type(IValue::from(1.5), FloatType::F16)
-            .unwrap();
-        assert_eq!(serde_json::to_string(&arr).unwrap(), "[1.5]");
-
-        let mut arr2 = IArray::new();
-        arr2.push_with_fp_type(IValue::from(0.3), FloatType::F16)
-            .unwrap();
-        assert_eq!(
-            serde_json::to_string(&arr2).unwrap(),
-            "[0.3]",
-            "F16 array should serialize 0.3 as '0.3', not '0.30004883' or '0.300048828125'"
-        );
-    }
-
-    #[test]
-    fn test_bf16_array_serialization_preserves_short_representation() {
-        let mut arr = IArray::new();
-        arr.push_with_fp_type(IValue::from(1.5), FloatType::BF16)
-            .unwrap();
-        assert_eq!(serde_json::to_string(&arr).unwrap(), "[1.5]");
-
-        let mut arr2 = IArray::new();
-        arr2.push_with_fp_type(IValue::from(0.3), FloatType::BF16)
-            .unwrap();
-        assert_eq!(
-            serde_json::to_string(&arr2).unwrap(),
-            "[0.3]",
-            "BF16 array should serialize 0.3 as '0.3'"
-        );
-    }
-
-    #[test]
-    fn test_typed_float_array_serialization_roundtrip() {
-        let input = "[0.3,0.1,0.7,1.0,2.5,100.0]";
-        let fp_types = [
-            FloatType::F16,
-            FloatType::BF16,
-            FloatType::F32,
-            FloatType::F64,
-        ];
-
-        let jsons: Vec<String> = fp_types
-            .iter()
-            .map(|&fp_type| {
-                let seed = IValueDeserSeed::new(Some(FPHAConfig::new_with_type(fp_type)));
-                let mut de = serde_json::Deserializer::from_str(input);
-                let arr = serde::de::DeserializeSeed::deserialize(seed, &mut de)
-                    .unwrap()
-                    .into_array()
-                    .unwrap();
-                let json_out = serde_json::to_string(&arr).unwrap();
-                assert_eq!(
-                    json_out, input,
-                    "{fp_type} round-trip should preserve the original JSON string"
-                );
-                json_out
-            })
-            .collect();
-
-        for pair in jsons.windows(2) {
-            assert_eq!(
-                pair[0], pair[1],
-                "all float types should produce identical JSON"
-            );
-        }
-    }
-
-    #[test]
-    fn test_f16_precision_loss_produces_different_but_short_representation() {
-        // Values with more significant digits than f16 can represent (~3.3 digits).
-        // The stored f16 value differs from the original, so the serialized string
-        // must differ too — but it should still be the shortest string that
-        // round-trips through f16.
-        let cases: &[(&str, &str)] = &[
-            ("3.14159", "3.14"), // pi truncated: f16 stores 3.140625
-            ("42.42", "42.4"),   // f16 stores 42.40625
-            ("12.345", "12.34"), // f16 stores 12.34375
-            ("0.5678", "0.568"), // f16 stores 0.56787109375
-        ];
-
-        for &(input, expected_f16) in cases {
-            let json_input = format!("[{input}]");
-
-            let f16_arr: IArray = {
-                let seed = IValueDeserSeed::new(Some(FPHAConfig::new_with_type(FloatType::F16)));
-                let mut de = serde_json::Deserializer::from_str(&json_input);
-                serde::de::DeserializeSeed::deserialize(seed, &mut de)
-                    .unwrap()
-                    .into_array()
-                    .unwrap()
-            };
-            let f16_json = serde_json::to_string(&f16_arr).unwrap();
-            assert_eq!(
-                f16_json,
-                format!("[{expected_f16}]"),
-                "F16 of {input}: should serialize as shortest f16 representation"
-            );
-
-            // Same values through F32 should preserve the original (enough precision)
-            let f32_arr: IArray = {
-                let seed = IValueDeserSeed::new(Some(FPHAConfig::new_with_type(FloatType::F32)));
-                let mut de = serde_json::Deserializer::from_str(&json_input);
-                serde::de::DeserializeSeed::deserialize(seed, &mut de)
-                    .unwrap()
-                    .into_array()
-                    .unwrap()
-            };
-            let f32_json = serde_json::to_string(&f32_arr).unwrap();
-            assert_eq!(
-                f32_json, json_input,
-                "F32 of {input}: should preserve the original representation"
-            );
-        }
-    }
-
-    #[test]
-    fn test_negative_float_array_serialization() {
-        let input = "[-0.3,-0.1,-1.0,-2.5,-100.0]";
-        let fp_types = [
-            FloatType::F16,
-            FloatType::BF16,
-            FloatType::F32,
-            FloatType::F64,
-        ];
-
-        for &fp_type in &fp_types {
-            let seed = IValueDeserSeed::new(Some(FPHAConfig::new_with_type(fp_type)));
-            let mut de = serde_json::Deserializer::from_str(input);
-            let arr = serde::de::DeserializeSeed::deserialize(seed, &mut de)
-                .unwrap()
-                .into_array()
-                .unwrap();
-            let json_out = serde_json::to_string(&arr).unwrap();
-            assert_eq!(
-                json_out, input,
-                "{fp_type} negative round-trip should preserve the original JSON string"
-            );
-        }
-    }
-
-    #[test]
-    fn test_negative_f16_precision_loss_produces_short_representation() {
-        let cases: &[(&str, &str)] = &[
-            ("-3.14159", "-3.14"),
-            ("-42.42", "-42.4"),
-            ("-0.5678", "-0.568"),
-        ];
-
-        for &(input, expected_f16) in cases {
-            let json_input = format!("[{input}]");
-            let seed = IValueDeserSeed::new(Some(FPHAConfig::new_with_type(FloatType::F16)));
-            let mut de = serde_json::Deserializer::from_str(&json_input);
-            let arr = serde::de::DeserializeSeed::deserialize(seed, &mut de)
-                .unwrap()
-                .into_array()
-                .unwrap();
-            let json_out = serde_json::to_string(&arr).unwrap();
-            assert_eq!(
-                json_out,
-                format!("[{expected_f16}]"),
-                "F16 of {input}: negative should serialize as shortest f16 representation"
-            );
-        }
-    }
-}
+mod tests;

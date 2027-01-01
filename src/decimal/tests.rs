@@ -1,5 +1,10 @@
 use super::*;
-use crate::test_support::{dec, exponent_text, hash_of, MAX, NEG_MAX, PROPERTY_SEED};
+use crate::test_support::{
+    classified, dec, exact, exponent_text, hash_of, random_decimal, random_finite_f64, Exact, MAX,
+    NEG_MAX, PROPERTY_SEED,
+};
+use crate::{INumber, IValue, NumberRepr};
+use mockalloc::record_allocs;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -17,6 +22,64 @@ fn json_text_fits_the_buffer_for_the_longest_layouts() {
 
         assert!(dec(text).to_json_text(&mut buf).len() <= 42, "{text}");
     }
+}
+
+#[test]
+fn the_shortest_text_has_the_value_of_the_text_serde_json_writes() {
+    let mut rng = StdRng::seed_from_u64(PROPERTY_SEED);
+    for _ in 0..10_000 {
+        let value = random_finite_f64(&mut rng);
+        let serde_text = serde_json::to_string(&value).expect("a finite f64 is JSON");
+        let mut buf = zmij::Buffer::new();
+
+        let shortest = f64_shortest_text(value, &mut buf);
+
+        assert_eq!(
+            shortest.parse::<Decimal>().map(Decimal::to_words),
+            serde_text.parse::<Decimal>().map(Decimal::to_words),
+            "{shortest} vs {serde_text}"
+        );
+    }
+}
+
+#[test]
+fn of_converts_ints_exactly_and_floats_through_their_shortest_text() {
+    #[rustfmt::skip]
+    let ints = [
+        (NumberRepr::Int(0), "0"), (NumberRepr::Int(-1), "-1"),
+        (NumberRepr::Int(i64::MIN), "-9223372036854775808"),
+        (NumberRepr::Int(i64::MAX), "9223372036854775807"),
+        (NumberRepr::UInt(1 << 63), "9223372036854775808"),
+        (NumberRepr::UInt((1 << 63) + 1), "9223372036854775809"),
+        (NumberRepr::UInt(u64::MAX), "18446744073709551615"),
+    ];
+    for (input, want) in ints {
+        let got = Decimal::of(input).expect("an int converts");
+
+        assert_eq!(got.to_string(), format!("{want}.0"), "{input:?}");
+    }
+    #[rustfmt::skip]
+    let floats = [
+        (0.1, "0.1"), (0.30000000000000004, "0.30000000000000004"), (1e23, "1e23"),
+        (5e-324, "5e-324"), (f64::MAX, "1.7976931348623157e308"), (-2.5, "-2.5"),
+        (f64::from(0.1_f32), "0.10000000149011612"), (1.0 + 2f64.powi(-20), "1.0000009536743164"),
+    ];
+    for (input, want) in floats {
+        let got = Decimal::of(NumberRepr::Float(input)).map(Decimal::to_le_bytes);
+
+        assert_eq!(got, Some(dec(want).to_le_bytes()), "{input:e}");
+    }
+    assert_ne!(
+        Decimal::of(NumberRepr::Float(0.1)),
+        Some(dec("0.1000000000000000055511151231257827")),
+        "a float converts through the number the user sees, not its binary value"
+    );
+    for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(Decimal::of(NumberRepr::Float(input)), None, "{input}");
+    }
+    let value = dec("0.10000000000000001");
+    let same = Decimal::of(NumberRepr::Decimal(value)).map(Decimal::to_le_bytes);
+    assert_eq!(same, Some(value.to_le_bytes()));
 }
 
 #[test]
@@ -93,6 +156,8 @@ fn from_str_reads_the_value_not_the_spelling() {
     assert_eq!(negative_zero, dec("0"));
     assert_eq!(hash_of(&negative_zero), hash_of(&dec("0")));
     assert_eq!(negative_zero.to_string(), "-0.0", "as the f64 -0.0 prints");
+    let stored = exact(&negative_zero.into_inumber());
+    assert_eq!(stored, Exact::Float((-0.0_f64).to_bits()));
 }
 
 #[test]
@@ -167,6 +232,44 @@ fn to_le_bytes_encodes_dpd_and_keeps_trailing_zeros() {
 }
 
 #[test]
+fn into_inumber_stores_the_shortest_text_of_an_f64_as_that_f64() {
+    #[rustfmt::skip]
+    let cases: [(&str, Option<f64>); 26] = [
+        ("0.1", Some(0.1)), ("0.10000000000000001", None), ("15.0", Some(15.0)), ("15", Some(15.0)),
+        ("-2.5", Some(-2.5)), ("0", Some(0.0)), ("-0", Some(-0.0)),
+        ("0.30000000000000004", Some(0.30000000000000004)), ("1.00000095367431640625", None),
+        ("123456789012345678901234567.1", None), ("9007199254740992", Some(9007199254740992.0)),
+        ("9007199254740993", None), ("18446744073709551616", None), ("100000000000000000000", Some(1e20)),
+        ("1e23", Some(1e23)), ("99999999999999991611392", None),
+        ("3.4028234663852886e38", Some(3.4028234663852886e38)), ("1.7976931348623157e308", Some(f64::MAX)),
+        ("1.7976931348623158e308", None), ("1e400", None), ("1e-400", None), ("2e-324", None),
+        ("5e-324", Some(5e-324)), ("1e-7000", Some(0.0)), ("-1e-7000", Some(-0.0)),
+        ("0.1000000000000000000000000000000000001", Some(0.1)),
+    ];
+    for (input, float) in cases {
+        let want = match float {
+            Some(value) => Exact::Float(value.to_bits()),
+            None => Exact::Decimal(dec(input).to_string()),
+        };
+
+        assert_eq!(exact(&classified(input)), want, "classify({input})");
+    }
+    #[rustfmt::skip]
+    let results = [
+        (Decimal::of(NumberRepr::Int(5)), Some(5.0_f64)),
+        (Decimal::of(NumberRepr::UInt(u64::MAX)), None),
+    ];
+    for (result, float) in results {
+        let value = result.expect("finite");
+        let want = float.map_or(Exact::Decimal(value.to_string()), |f| {
+            Exact::Float(f.to_bits())
+        });
+
+        assert_eq!(exact(&value.into_inumber()), want, "classify({value})");
+    }
+}
+
+#[test]
 fn display_and_to_json_text_write_the_canonical_layout() {
     // An f64's shortest text prints as serde_json lays out that f64. Any other value prints as
     // dec does, plain iff its exponent is at most 0 and its adjusted exponent at least -6, with
@@ -207,12 +310,130 @@ fn display_and_to_json_text_write_the_canonical_layout() {
 }
 
 #[test]
+fn text_round_trips_give_back_every_decimal_and_float() {
+    let mut rng = StdRng::seed_from_u64(PROPERTY_SEED);
+    #[rustfmt::skip]
+    let mut decimals: Vec<Decimal> = ["0.10000000000000001", "1e400", "-1e-400", "2e-6176", MAX, "9007199254740993"]
+        .into_iter().map(dec).collect();
+    decimals.extend((0..3000).map(|_| random_decimal(&mut rng)));
+    let mut floats = vec![
+        0.0,
+        -0.0,
+        1e16,
+        1e15,
+        1e-5,
+        1e-6,
+        1e20,
+        0.1,
+        5e-324,
+        f64::MAX,
+    ];
+    floats.push(-f64::MIN_POSITIVE);
+    floats.extend((0..3000).map(|_| random_finite_f64(&mut rng)));
+    for value in decimals {
+        let text = value.to_string();
+        assert_eq!(dec(&text), value, "{text}");
+        assert_eq!(dec(&text).to_string(), text, "the text is stable");
+        // A stored scalar: its serialized text classifies back into the same number.
+        let scalar = IValue::from(value.into_inumber());
+        let written = crate::to_string(&scalar).expect("in-memory write");
+        let number = scalar.as_number().expect("a number");
+        assert_eq!(
+            exact(&classified(&written)),
+            exact(number),
+            "classify({written})"
+        );
+        assert_eq!(serde_json::to_string(&scalar).expect("serializes"), written);
+    }
+    for float in floats {
+        let value = Decimal::of(NumberRepr::Float(float)).expect("finite");
+        let want = serde_json::to_string(&float).expect("a finite f64 serializes");
+
+        assert_eq!(value.to_string(), want, "Decimal::of({float:e})");
+        assert_eq!(value.to_f64_lossy().to_bits(), float.to_bits(), "{float:e}");
+        assert_eq!(
+            exact(&value.into_inumber()),
+            Exact::Float(float.to_bits()),
+            "{float:e}"
+        );
+        let written = crate::to_string(&IValue::from(float)).expect("in-memory write");
+        assert_eq!(
+            exact(&classified(&written)),
+            Exact::Float(float.to_bits()),
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn an_inumber_parses_a_json_number_and_classifies_it_as_a_parse_does() {
+    #[rustfmt::skip]
+    let cases = [
+        ("1", "Int(1)"),
+        ("-9223372036854775808", "Int(-9223372036854775808)"),
+        ("18446744073709551615", "UInt(18446744073709551615)"),
+        // The integer 0 would drop the sign.
+        ("-0", "Float(-0.0)"),
+        ("15.0", "Float(15.0)"),
+        ("1e2", "Float(100.0)"),
+        ("0.1", "Float(0.1)"),
+        ("18446744073709551616", "Decimal(18446744073709551616.0)"),
+        ("0.10000000000000001", "Decimal(0.10000000000000001)"),
+    ];
+    for (text, want) in cases {
+        let number: INumber = text.parse().expect("a JSON number");
+        assert_eq!(format!("{:?}", number.repr()), want, "{text}");
+    }
+}
+
+#[test]
+fn an_inumber_rejects_what_a_decimal_rejects() {
+    let syntax = [
+        "", "abc", " 1", "1 ", "+1", ".5", "1.", "01", "NaN", "Infinity", "1e",
+    ];
+    for text in syntax {
+        let parsed = text.parse::<INumber>().map(|_| ());
+        assert_eq!(parsed, Err(ParseDecimalError::Syntax), "{text:?}");
+    }
+    let parsed = "1e7000".parse::<INumber>().map(|_| ());
+    assert_eq!(parsed, Err(ParseDecimalError::OutOfRange));
+}
+
+#[test]
+fn a_parse_and_a_classification_allocate_at_most_one_c_string_and_the_number() {
+    let texts = [
+        "0.10000000000000001",
+        "123456789012345678901234567.1",
+        "1e400",
+        "0.1",
+    ];
+    let allocations = record_allocs(|| {
+        for text in texts {
+            std::hint::black_box(text.parse::<Decimal>().expect("a JSON number"));
+        }
+    });
+    // dec copies each text it parses into a C string.
+    assert_eq!(allocations.num_allocs(), texts.len() as u64, "parse");
+
+    let decimals = texts.map(dec);
+    let allocations = record_allocs(|| {
+        for decimal in decimals {
+            std::hint::black_box(decimal.into_inumber());
+        }
+    });
+    // Classifying parses the shortest text of the nearest f64.
+    let limit = 2 * texts.len() as u64;
+    assert!(allocations.num_allocs() <= limit, "classify");
+}
+
+#[test]
 fn every_spelling_of_a_value_and_both_parse_paths_round_alike() {
     let mut rng = StdRng::seed_from_u64(PROPERTY_SEED);
     for _ in 0..10_000 {
         let coefficient = rng.gen::<u128>() % 10_u128.pow(rng.gen_range(1..=36));
         let exponent: i64 = rng.gen_range(-6200..=6140);
-        let sign = if rng.gen_bool(0.5) { "-" } else { "" };
+        let is_negative = rng.gen_bool(0.5);
+        let sign = if is_negative { "-" } else { "" };
         let text = format!("{sign}{coefficient}e{exponent}");
         // The same value behind leading zeros and before trailing ones.
         let digits = coefficient.to_string();
@@ -231,11 +452,63 @@ fn every_spelling_of_a_value_and_both_parse_paths_round_alike() {
         let extended = format!("{sign}{digits}.{filler}{tail}e{exponent}");
         let parsed: Result<Decimal, ParseDecimalError> = text.parse();
 
+        assert_eq!(
+            Decimal::from_coefficient(is_negative, coefficient, exponent),
+            parsed,
+            "{text}"
+        );
         assert_eq!(padded.parse(), parsed, "{padded}");
         for text in [&text, &extended] {
             let long = parse_long(text).expect("a number");
             let long = long.is_finite().then_some(Decimal(long));
             assert_eq!(long, Decimal::from_literal(text).ok(), "{text}");
         }
+    }
+}
+
+#[test]
+fn mixed_comparisons_are_exact_and_equal_numbers_hash_alike() {
+    let mut rng = StdRng::seed_from_u64(PROPERTY_SEED);
+    let mut equal_pairs = 0;
+    for _ in 0..20_000 {
+        // An f64's exact value when it is short enough, and its neighbourhood.
+        let float = match rng.gen_range(0..3) {
+            0 => f64::from(rng.gen::<i32>()) / 1024.0,
+            1 => rng.gen::<u64>() as f64,
+            _ => random_finite_f64(&mut rng),
+        };
+        let value = match rng.gen_range(0..3) {
+            0 => dec(&format!("{float:.33e}")),
+            1 => Decimal::of(NumberRepr::Float(float)).expect("finite"),
+            _ => random_decimal(&mut rng),
+        };
+        let exact_float = Context::<ExactF64>::default()
+            .parse(format!("{float:.766e}"))
+            .expect("a number");
+        let want = ExactF64::from(value.0).partial_cmp(&exact_float);
+
+        assert_eq!(Some(value.cmp_f64(float)), want, "{value} vs {float:e}");
+        if want == Some(Ordering::Equal) {
+            equal_pairs += 1;
+            assert_eq!(
+                hash_of(&INumber::new_decimal(value)),
+                hash_of(&INumber::try_from(float).expect("finite")),
+                "{value} and {float:e}"
+            );
+        }
+    }
+    assert!(equal_pairs > 1000, "only {equal_pairs} equal pairs");
+}
+
+#[test]
+fn a_whole_decimal_prints_as_a_float_so_it_never_becomes_an_int() {
+    for text in ["3.6669870800475232e16", "12345678901234567.0", "1e20"] {
+        let printed = dec(text).to_string();
+        let number: INumber = printed.parse().expect("a JSON number");
+        assert!(
+            !matches!(number.repr(), NumberRepr::Int(_) | NumberRepr::UInt(_)),
+            "{printed}"
+        );
+        assert_eq!(dec(&printed), dec(text), "{printed}");
     }
 }
