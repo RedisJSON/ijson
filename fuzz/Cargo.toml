@@ -69,3 +69,10 @@ path = "fuzz_targets/fuzz_parse_str.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_number_roundtrips"
+path = "fuzz_targets/fuzz_number_roundtrips.rs"
+test = false
+doc = false
+bench = false
