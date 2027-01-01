@@ -27,7 +27,7 @@ pub enum RecursionLimit {
 /// error, as serde_json reports it.
 ///
 /// The elements of an FPHA float array are rounded to the element type without their text being
-/// read, as before.
+/// read, as before. [`FloatType::Dec128`](crate::FloatType::Dec128) stores each literal exactly.
 pub fn parse_str(
     text: &str,
     fpha_config: Option<FPHAConfig>,

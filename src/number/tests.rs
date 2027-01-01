@@ -10,7 +10,7 @@ fn float(value: f64) -> INumber {
     INumber::try_from(value).expect("the tests pass finite floats only")
 }
 
-/// An unclassified decimal.
+/// An unclassified decimal, as a transient DEC128 element read gives it.
 fn boxed(text: &str) -> INumber {
     INumber::new_decimal(dec(text))
 }

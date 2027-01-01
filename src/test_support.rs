@@ -6,11 +6,23 @@ use std::hash::{Hash, Hasher};
 use rand::rngs::StdRng;
 use rand::Rng;
 
+use crate::array::ArraySliceRef;
 use crate::{Decimal, INumber, IValue, NumberRepr};
 
 pub(crate) const MAX: &str = "9.999999999999999999999999999999999e6144";
 pub(crate) const NEG_MAX: &str = "-9.999999999999999999999999999999999e6144";
 pub(crate) const PROPERTY_SEED: u64 = 0x5EED_DEC1_28AB_CDEF;
+
+/// 16-byte cells no finite decimal128 encodes, with what each one is.
+pub(crate) fn refused_cells() -> [([u8; 16], &'static str); 4] {
+    let top_byte = |byte: u8| (u128::from(byte) << 120).to_le_bytes();
+    [
+        (top_byte(0x78), "+infinity"),
+        (top_byte(0xF8), "-infinity"),
+        (top_byte(0x7C), "quiet NaN"),
+        (top_byte(0x7E), "signalling NaN"),
+    ]
+}
 
 pub(crate) fn dec(text: &str) -> Decimal {
     text.parse().expect("a JSON number in range")
@@ -91,6 +103,16 @@ pub(crate) fn random_decimal(rng: &mut StdRng) -> Decimal {
 
 /// Documents holding decimals, with their compact text (`e+` spelled by `exponent_text`).
 pub(crate) fn documents_with_decimals() -> Vec<(IValue, &'static str)> {
+    let dec128 = crate::ijson!([
+        (decimal_value("0.10000000000000001")),
+        (decimal_value("1e400")),
+        0.5,
+        1e15,
+        1e16,
+        1e-6
+    ]);
+    let cells = dec128.as_array().expect("an array").as_slice();
+    assert!(matches!(cells, ArraySliceRef::Dec128(_)), "{dec128:?}");
     vec![
         (decimal_value("0.10000000000000001"), "0.10000000000000001"),
         (
@@ -112,6 +134,10 @@ pub(crate) fn documents_with_decimals() -> Vec<(IValue, &'static str)> {
                 "d": [(decimal_value("18446744073709551616")), 0.5], "e": 1.5, "f": "s"
             }),
             r#"{"a":{"b":["x",0.10000000000000001],"c":1e+400},"d":[18446744073709551616.0,0.5],"e":1.5,"f":"s"}"#,
+        ),
+        (
+            dec128,
+            "[0.10000000000000001,1e+400,0.5,1000000000000000.0,1e+16,1e-6]",
         ),
     ]
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::{
-    classified, dec, exact, exponent_text, hash_of, random_decimal, random_finite_f64, Exact, MAX,
-    NEG_MAX, PROPERTY_SEED,
+    classified, dec, exact, exponent_text, hash_of, random_decimal, random_finite_f64,
+    refused_cells, Exact, MAX, NEG_MAX, PROPERTY_SEED,
 };
 use crate::{INumber, IValue, NumberRepr};
 use mockalloc::record_allocs;
@@ -362,6 +362,27 @@ fn text_round_trips_give_back_every_decimal_and_float() {
             Exact::Float(float.to_bits()),
             "{written}"
         );
+    }
+}
+
+#[test]
+fn from_le_bytes_inverts_to_le_bytes_and_refuses_what_is_not_finite() {
+    let mut rng = StdRng::seed_from_u64(PROPERTY_SEED);
+    #[rustfmt::skip]
+    let mut decimals: Vec<Decimal> = ["0", "-0", "1.10", "1e-6176", "-1e6144", MAX, NEG_MAX, "0.10000000000000001"]
+        .into_iter().map(dec).collect();
+    decimals.extend((0..3000).map(|_| random_decimal(&mut rng)));
+    for value in decimals {
+        let decoded = Decimal::from_le_bytes(value.to_le_bytes()).map(Decimal::to_le_bytes);
+        assert_eq!(decoded, Some(value.to_le_bytes()), "{value}");
+        assert_eq!(
+            Decimal::from_words(value.to_words()).to_le_bytes(),
+            value.to_le_bytes(),
+            "{value}"
+        );
+    }
+    for (cell, what) in refused_cells() {
+        assert_eq!(Decimal::from_le_bytes(cell), None, "{what}");
     }
 }
 
