@@ -23,6 +23,9 @@ pub use arith::{DecimalOp, IntegralMode, NumberOpError};
 /// An f64's shortest text has at most this many significant digits.
 pub(crate) const MAX_SHORTEST_DIGITS: u32 = 17;
 
+/// A decimal128 coefficient has this many digits.
+pub(crate) const COEFFICIENT_DIGITS: usize = 34;
+
 /// dec writes a value with a fraction plain if its first digit is at 10^-6 or above.
 const MIN_PLAIN_EXPONENT: i32 = -6;
 

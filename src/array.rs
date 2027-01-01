@@ -1139,9 +1139,8 @@ impl IArray {
     ) -> Result<(), IJsonError> {
         let item = item.into();
         let desired_tag = fp_type.into();
-        let current_tag = self.header().type_tag();
         let len = self.len();
-        if !item.is_number() || (current_tag != desired_tag && len > 0) {
+        if !item.is_number() || !self.pushes_as_fp_type(fp_type) {
             return self.push(item);
         }
         let can_fit = || match fp_type {
@@ -1170,6 +1169,12 @@ impl IArray {
             self.header_mut().push_lossy(item);
         }
         Ok(())
+    }
+
+    /// Whether [`IArray::push_with_fp_type`] stores the next number as an `fp_type` cell: while
+    /// the array is empty or has that type. Otherwise the number is pushed as it is.
+    pub(crate) fn pushes_as_fp_type(&self, fp_type: FloatType) -> bool {
+        self.is_empty() || self.header().type_tag() == ArrayTag::from(fp_type)
     }
 
     /// Pushes a new item onto the back of the array.
